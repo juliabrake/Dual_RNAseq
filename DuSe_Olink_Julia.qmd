@@ -1,0 +1,2883 @@
+---
+title: "DuSe Olink Analysis"
+author: "Julia Brake & Nicholas Sumpter"
+date: "`r Sys.Date()`"
+format: 
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+editor: source
+---
+
+# Background
+
+This project involves the use of the T48 cytokine panel from Olink to analyze functional differences between healthy macrophages and macrophages from people with type 1 diabetes after 4 hours of Mtb-infection. 
+
+```{r setup, message = F, warning = F}
+# Loading packages.
+
+# Loading packages for DEG analysis. 
+library(DOSE)
+library(ggrepel)
+library(pheatmap)
+library(scales)
+library(psych)
+library(broom)
+library(ggpmisc)
+library(dplyr)
+library(readxl)
+library(EnvStats)
+library(knitr)
+library(factoextra)
+library(OlinkAnalyze)
+library(table1)
+library(tidygraph)
+library(igraph)
+library(ggraph)
+library(foreign)
+library(haven)
+library(iglu)
+library(openxlsx)
+library(cowplot)
+#library(WGCNA)
+library(reshape2)
+library(fs)
+library(here)
+library(tidyverse)
+
+
+# Setting path variable to location of this analysis.
+path1 <- path("/Users/julia/Library/CloudStorage/OneDrive-Radboudumc/Data_analyses/DuSe_Olink")
+
+# Setting working directory to path variable.
+setwd(path1)
+
+knitr::opts_chunk$set(message = F, warning = F)
+```
+
+# Metadata
+
+```{r}
+# Reading in olink plate layout document from H drive for all 352 samples.
+olink_layout <- read_excel(path(path1, "data/Samplemanifest_template T48 2 plt JB.xlsx"), col_types = "text") |> 
+  select(SampleID, PlateID, WellID) |> 
+  filter(!str_detect(WellID, "6"))
+
+# Reading in sample list (sheet 1). 
+final_samplelist <- read_excel(path(path1, "data/DuSe_Olink_samples.xlsx"), sheet = 1, col_types = "text") |> 
+  select(SampleID, ParticipantID,Sampletype, Phenotype, Condition)
+
+# Combining files.
+all_samples <- olink_layout |> 
+  left_join(final_samplelist, by = c("SampleID"))
+
+# Reading in the metadata file. 
+original_metadata <- read_excel(path(path1, "data/DuSe Participants metadata.xlsx"), col_types = "text")
+
+# Merging both files. 
+all_samples_meta <- all_samples |> 
+  left_join(original_metadata, by = c("ParticipantID")) 
+
+#Remove second phenotype column. 
+all_samples_meta <- all_samples_meta %>%
+  select(-Phenotype.y) %>%
+  rename(Phenotype = Phenotype.x)
+
+# Cleaning up R environment.
+rm(all_samples, final_samplelist, olink_layout, original_metadata)
+
+```
+
+# Olink
+
+Julia measured protein concentrations in the supernatant of these individuals using the Olink Target 48 Cytokine (v.932009). Olink Target 48 Cytokine is a reagent kit measuring 45 well-established, inflammation-related human protein biomarkers simultaneously. Julia used the in-house Olink machine for this, performed by Liesbeth van Emst.
+
+Julia was provided with the raw output data from Olink as provided by Liesbeth. Absolute concentrations of all proteins were used for the analysis. Lower limit of detection is calculated per plate based on the negative control readings for each protein + 3SD. On each plate controls with known absolute concentrations were used to calculate the absolute concentrations. 
+
+We set any values above limit of quantification to the value of the limit.
+
+## Reading data + metadata
+
+```{r}
+# Reading in the data and cleaning up names of proteins.
+olink_data <- read_excel(path(path1, "data/DuSe_QUANT long.xlsx")) |> 
+  mutate(Assay = case_when(Assay == "IL33" ~ "IL-33",
+                           Assay == "IL27" ~ "IL-27",
+                           Assay == "IL2" ~ "IL-2",
+                           Assay == "TGFA" ~ "TGFα",
+                           Assay == "IL1B" ~ "IL-1β",
+                           Assay == "IL6" ~ "IL-6",
+                           Assay == "IL4" ~ "IL-4",
+                           Assay == "IL17F" ~ "IL-17F",
+                           Assay == "IL13" ~ "IL-13",
+                           Assay == "IL18" ~ "IL-18",
+                           Assay == "IFNG" ~ "IFNγ",
+                           Assay == "IL10" ~ "IL-10",
+                           Assay == "IL15" ~ "IL-15",
+                           Assay == "IL17C" ~ "IL-17C",
+                           Assay == "IL17A" ~ "IL-17A",
+                           Assay == "LTA" ~ "LTα",
+                           TRUE ~ Assay),
+         Quantified_value = case_when(Quantified_value == "NaN" ~ NA_character_,
+                                      Quantified_value == "No Data" ~ NA_character_,
+                                      Quantified_value == "> ULOQ" ~ as.character(ULOQ),
+                                      TRUE ~ Quantified_value),
+         Quantified_value = as.numeric(Quantified_value))
+
+# Attaching metadata and excluding any samples missing a phenotype (--> removes excluded samples and sample controls).
+olink_data_meta <- olink_data |> 
+  left_join(all_samples_meta, by = "SampleID") |> 
+  filter(!is.na(Phenotype))
+
+```
+
+## Quality control
+
+Olink data quality control is largely done prior to obtaining the file. Any cells in the excel file with no values are cells that failed to produce data or cells that failed QC and were manually excluded by the Olink analyst.
+
+Reading online (https://olink.com/faq/what-does-it-mean-if-samples-are-flagged-in-the-qc/) it seems that the term "Warning" really means "Fail" for the QC_Warning column (due to an internal control on the plate such as the incubation or detection control being outside of the accepted range). It therefore makes sense to remove all samples that received a QC warning. However, having spoken to Liesbeth, she already excluded samples that had sufficiently deviating values across all measured proteins, and these all have blank cells in the output file, therefore it is recommended that we should use all samples unless they substantially deviate when plotting a PCA (or IQR vs median plot). Also, the best practice in other fields is to set all values below the LOD to the LOD itself, however I have been informed this is essentially unnecessary with Olink data as the range of data below the LOD is extremely small and this will make essentially no difference to the overall results.
+
+```{r}
+# Identifying samples that are missing values.
+missing_data <- olink_data_meta |> 
+  group_by(SampleID) |> 
+  summarize(N_NA = sum(is.na(Quantified_value))) |> 
+  filter(N_NA > 0)
+
+# Excluding samples with all missing values.
+olink_data_meta_qc1 <- olink_data_meta |> 
+  filter(!SampleID %in% (missing_data |> filter(N_NA == 45) |> pull(SampleID)))
+
+# Call Quantified_value column "NPX" for Olink functions from their in-house package. 
+# Note that these are not NPX, but absolute values still!
+olink_data_meta_qc2 <- olink_data_meta_qc1 %>%
+  rename(NPX = Quantified_value)
+
+# Visualizing potential outliers by IQR vs sample median. HC14- could be an outlier. 
+olink_qc_plot(olink_data_meta_qc2)
+
+# Excluding outlier samples. -> not done. 
+#olink_data_meta_qc2 <- olink_data_meta_qc1 |> 
+#  filter(!SampleID %in% c(""))
+
+```
+
+Next, the percentage of samples below the limit of detection per group for each assay is calculated and the difference in this percentage between phenotype groups/condition is observed. If there is no obvious difference between groups then all proteins with \> 25% samples below LOD will be excluded. Note that this is sometimes referred to as missingness, but I believe this is misleading as there is a value provided, it was simply below the LOD.
+
+Based on the below output, all assays that have more than 25% of samples below LOD in all groups are removed, which removes 9 of the 45 proteins.
+
+Resulting in 36 proteins. 
+
+```{r}
+# Calculating percentage below LOD per assay for each condition.
+below_LOD_data <- olink_data_meta_qc1 |> 
+  mutate(below_LOD = Quantified_value < LLOQ) |> 
+  group_by(Phenotype, Condition, Assay) |> 
+  summarize(below_LOD_percent = sum(below_LOD, na.rm = T) / n() * 100)
+
+# Identifying all Assays with at least one group over 25% below LOD.
+over_25 <- below_LOD_data |> 
+  group_by(Assay) |> 
+  summarize(N_over25 = sum(below_LOD_percent > 25)) |> 
+  filter(N_over25 > 0)
+
+# Plotting LOD data.
+below_LOD_data |> 
+  filter(Assay %in% over_25$Assay) |> 
+  mutate(Assay = factor(Assay),
+         Assay = reorder(Assay, below_LOD_percent, decreasing = T)) |> 
+  ggplot(aes(x = Assay, y = below_LOD_percent, color = Phenotype, shape = Condition)) +
+  geom_hline(yintercept = 25, color = "darkred", linetype = 2) +
+  geom_point(size = 2) +
+  scale_y_continuous(expand = c(0, 0), limits = c(0, 100)) +
+  scale_color_manual(values = c("deeppink3", "blue4")) +
+  labs(y = "Below LOD (%)") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        axis.title.x = element_blank(),
+        panel.grid.minor.y = element_blank())
+
+ggsave(filename = path(path1, "output/Olink_LODs.svg"), height = 5, width = 7, units = "in")
+
+
+# Excluding assays with more than 25% of samples below LOD in all 4 phenotype groups.
+olink_data_meta_qc_final <- olink_data_meta_qc1 |> 
+  filter(!Assay %in% (over_25 |> filter(N_over25 == 4) |> pull(Assay)))
+
+rm(below_LOD_data, missing_data, olink_data, olink_data_meta, olink_data_meta_qc1, olink_data_meta_qc2, over_25, all_samples_meta)
+```
+
+QC based on missing data (NAs). Based on the below output, all assays that have more than 25% of missing values in all groups are removed, which removes NONE of the proteins.
+
+```{r}
+# Calculating percentage missing per assay for each phenotype/timepoint.
+missing_data <- olink_data_meta_qc_final |> 
+  mutate(missing = is.na(Quantified_value)) |>    # Is Lower Limit of Quantification (LLOQ) right here? 
+  group_by(Phenotype, Condition, Assay) |> 
+  summarize(missing_percent = sum(missing, na.rm = T) / n() * 100)
+
+# Identifying all Assays with at least one group over 25% missing.
+over_25 <- missing_data |> 
+  group_by(Assay) |> 
+  summarize(N_over25 = sum(missing_percent > 25)) |> 
+  filter(N_over25 > 0)
+
+# Plotting LOD data.
+missing_data |> 
+  filter(Assay %in% over_25$Assay) |> 
+  mutate(Assay = factor(Assay),
+         Assay = reorder(Assay, missing_percent, decreasing = T)) |> 
+  ggplot(aes(x = Assay, y = missing_percent, color = Phenotype, shape = Condition)) +
+  geom_hline(yintercept = 25, color = "darkred", linetype = 2) +
+  geom_point(size = 2) +
+  scale_y_continuous(expand = c(0, 0), limits = c(0, 100)) +
+  scale_color_manual(values = c("deeppink3", "blue4")) +
+  labs(y = "Missing (%)") +
+  theme_bw() +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        axis.title.x = element_blank(),
+        panel.grid.minor.y = element_blank())
+
+rm(over_25, missing_data)
+```
+
+### Unique sampleset
+
+Create a dataframe with unique ParticipantIDs for metadata table.
+
+```{r}
+# Create a df with unique ParticipantIDs.
+unique_patients_Olink <- olink_data_meta_qc_final %>%
+                          distinct(ParticipantID, .keep_all = TRUE)
+
+# convert values to numeric.
+#colnames(unique_patients_Olink)
+cols_to_convert <- c(28, 30:34, 41:42, 47, 53:70)
+unique_patients_Olink <- unique_patients_Olink %>% mutate(across(all_of(cols_to_convert), as.numeric))
+
+# create function to round up to 2 decimals for selected columns.
+round_columns <- function(df) {
+  df$`Weight (kg)`      <- round(df$`Weight (kg)`, 2)
+  df$`BMI (kg/m2)`      <- round(df$`BMI (kg/m2)`, 2)
+  df$`Glucose (mmol/L)` <- round(df$`Glucose (mmol/L)`, 2)
+  df$`Neutrophils (%)`  <- round(df$`Neutrophils (%)`, 2)
+  df$`Lymphocytes (%)`  <- round(df$`Lymphocytes (%)`, 2)
+  df$`Monocytes (%)`    <- round(df$`Monocytes (%)`, 2)
+  df$`Eosinophils (%)`  <- round(df$`Eosinophils (%)`, 2)
+  df$`Basophils (%)`    <- round(df$`Basophils (%)`, 2)
+  
+  return(df)
+}
+
+# round in my dataframe to 2 decimals. 
+unique_patients_Olink <- round_columns(unique_patients_Olink)
+
+rm(cols_to_convert)
+```
+
+### NA values
+
+```{r}
+# Check how many NA values are in the data. 
+na_counts_per_cytokine <- olink_data_meta_qc_final %>%
+  group_by(Assay) %>%
+  summarize(na_count = sum(is.na(Quantified_value))) %>%
+  arrange(desc(na_count))  # sort by the number of NAs in descending order
+
+head(na_counts_per_cytokine)
+
+```
+
+
+## Distribution
+
+Since the absolute values of the cytokines are not normally distributed, non-parametric tests were used in the following analyses. Moreover, data is more highly variable in the Mtb-infected state than in the RMPI treated state, hence, the homogeneity of variance is not the same between conditions. That is also why a non parametric test has to be used anyways. 
+Log transformation of the data does not solve the variance heterogeneity between conditions and would not guarantee a normal distribution; therefore, absolute values are used. 
+
+```{r}
+# Check distribution of cytokine levels. 
+df <- olink_data_meta_qc_final |>
+  select(SampleID, Assay, Condition, Quantified_value)
+
+# Plot histograms for each cytokine.
+ggplot(df, aes(x = Quantified_value)) +
+  geom_histogram(bins = 30, fill = "skyblue", color = "black") + 
+  facet_wrap(~ Assay, scales = "free_x") + 
+  theme_bw() +
+  labs(title = "Distribution of Cytokine Measurements", 
+       x = "Cytokine Measurement", 
+       y = "Frequency") +
+  theme(strip.text = element_text(size = 8))
+
+ggsave(filename = path(path1, "output/Olink_Histograms.svg"), height = 10, width = 10, units = "in")
+
+```
+
+## PCA
+
+```{r}
+# Baseline differences.
+tmp <- olink_data_meta_qc_final |> 
+  select(SampleID, Condition, Phenotype, Sex, Assay, Quantified_value) |> 
+  pivot_wider(names_from = Assay, values_from = Quantified_value) |> 
+  drop_na(`CCL8`:`MMP1`) |> 
+  mutate(across(`CCL8`:`MMP1`, function(x) (x - mean(x, na.rm = T)) / sd(x, na.rm = T)),
+         Condition = factor(Condition),
+         Phenotype = factor(Phenotype),
+         Sex = factor(Sex))
+
+pca_res <- prcomp(tmp |> select(`CCL8`:`MMP1`))
+
+pca_trans <- cbind(as_tibble(pca_res$x), tmp |> select(SampleID:Sex))
+
+percent <- round(as.numeric(summary(pca_res)$importance[2,]) * 100, 1)
+
+pca_trans |> 
+  ggplot(aes(x = PC1, y = PC2, color = Phenotype)) +  # Add group aesthetic
+  geom_point(aes(shape = Condition), size = 3, alpha = 0.8) +
+  geom_text(aes(label = SampleID), vjust = -1, size = 3, check_overlap = TRUE, show.legend = F) +  
+    geom_text_repel(aes(label = SampleID), size = 3, box.padding = 0.3, max.overlaps = 10) +
+  stat_ellipse(aes(linetype = Condition)) +
+  labs(title = "Olink measurements",
+       x = paste0("PC1 [", percent[1], "%]"),
+       y = paste0("PC2 [", percent[2], "%]")) +
+  scale_color_manual(values = c("deeppink3", "blue4")) +
+  theme_bw() +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank(),
+        panel.grid = element_blank(),
+        legend.title = element_blank(),
+        plot.title = element_text(hjust = 0.5))
+
+ggsave(filename = path(path1, "output/Olink_PCA_outliers.svg"), height = 4, width = 5, units = "in")
+
+rm(percent, pca_trans, pca_res, tmp)
+```
+
+## Excluding outliers 
+
+Based on the PCA, HC14- and DM15- are clear outliers from the rest of the clusters, and therefore, are excluded for further analysis. 
+Also, in the barplots for IFNy, HC14- had the highest concentration of ALL samples (even though this should be an uninfected sample), indicating again, that this is an outlier.
+
+Furthermore, DM16- is excluded based on the RNA-sequencing data, in which it clearly clustered with the infected samples even though it should have been an uninfected sample. 
+
+```{r}
+# Excluding HC14-, DM15-, and DM16-.
+olink_data_meta_qc_final <- olink_data_meta_qc_final |>
+  filter(SampleID != "HC14-" & SampleID != "DM15-" & SampleID != "DM16-")
+
+```
+
+```{r}
+# Baseline differences.
+tmp <- olink_data_meta_qc_final |> 
+  select(SampleID, Condition, Phenotype, Sex, Assay, Quantified_value) |> 
+  pivot_wider(names_from = Assay, values_from = Quantified_value) |> 
+  drop_na(`CCL8`:`MMP1`) |> 
+  mutate(across(`CCL8`:`MMP1`, ~ (.-mean(., na.rm = TRUE)) / sd(., na.rm = TRUE)),
+         Condition = factor(Condition, levels = c("Uninfected", "Infected")),
+         Phenotype = factor(Phenotype, levels = c("HC", "DM")),
+         Sex = factor(Sex))
+
+# Perform PCA
+pca_res <- prcomp(tmp |> select(`CCL8`:`MMP1`))
+
+# Format PCA result as a data frame with explained variance
+pcaData <- cbind(as_tibble(pca_res$x), tmp |> select(SampleID:Sex))
+percentVar <- round(100 * summary(pca_res)$importance[2,])
+
+# Plot with ggplot
+ggplot(pcaData, aes(x = PC1, y = PC2)) +
+  geom_point(aes(color = Phenotype, shape = Condition), size = 3, alpha = 0.8) +
+  stat_ellipse(aes(color = Phenotype, linetype = Condition)) +
+  labs(x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_manual(values = c("HC" = "blue4", "DM" = "deeppink3")) +
+  scale_linetype_manual(values = c("Uninfected" = "solid", "Infected" = "dotted")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+ggsave(filename = "output/DuSe_Olink_PCA.svg", height = 3, width = 4, units = "in")
+
+```
+
+```{r}
+# Infection state differences.
+tmp <- olink_data_meta_qc_final |> 
+  select(SampleID, Condition, Phenotype, Sex, Assay, Quantified_value) |> 
+  pivot_wider(names_from = Assay, values_from = Quantified_value) |> 
+  drop_na(`CCL8`:`MMP1`) |> 
+  mutate(across(`CCL8`:`MMP1`, ~ (.-mean(., na.rm = TRUE)) / sd(., na.rm = TRUE)),
+         Condition = factor(Condition, levels = c("Uninfected", "Infected")),
+         Phenotype = factor(Phenotype),
+         Sex = factor(Sex))
+
+# Perform PCA
+pca_res <- prcomp(tmp |> select(`CCL8`:`MMP1`))
+
+# Format PCA result as a data frame with explained variance
+pcaData <- cbind(as_tibble(pca_res$x), tmp |> select(SampleID:Sex))
+percentVar <- round(100 * summary(pca_res)$importance[2,])
+
+# Plot with ggplot
+ggplot(pcaData, aes(x = PC1, y = PC2)) +
+  geom_point(aes(color = Condition), size = 3, alpha = 0.8) +
+  stat_ellipse(aes(group = Condition, linetype = Condition)) +
+  labs(title = "Olink measurements infection state",
+       x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_manual(values = c("Uninfected" = "darkgreen", "Infected" = "green")) +
+  scale_linetype_manual(values = c("Uninfected" = "solid", "Infected" = "dotted")) +
+  theme_bw() +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank(),
+        panel.grid = element_blank(),
+        legend.title = element_blank(),
+        plot.title = element_text(hjust = 0.5))
+
+# Save the plot
+ggsave(filename = "output/Olink_PCA_infection_state.svg", height = 3, width = 4, units = "in")
+
+
+```
+
+```{r}
+# Sex differences.
+tmp <- olink_data_meta_qc_final |> 
+  select(SampleID, Condition, Phenotype, Sex, Assay, Quantified_value) |> 
+  pivot_wider(names_from = Assay, values_from = Quantified_value) |> 
+  drop_na(`CCL8`:`MMP1`) |> 
+  mutate(across(`CCL8`:`MMP1`, ~ (.-mean(., na.rm = TRUE)) / sd(., na.rm = TRUE)),
+         Condition = factor(Condition),
+         Phenotype = factor(Phenotype),
+         Sex = factor(Sex, levels = c("Female", "Male")))  # Order Sex if needed
+
+# Perform PCA
+pca_res <- prcomp(tmp |> select(`CCL8`:`MMP1`))
+
+# Format PCA result as a data frame with explained variance
+pcaData <- cbind(as_tibble(pca_res$x), tmp |> select(SampleID:Sex))
+percentVar <- round(100 * summary(pca_res)$importance[2,])
+
+# Plot with ggplot
+ggplot(pcaData, aes(x = PC1, y = PC2)) +
+  geom_point(aes(color = Sex), size = 3, alpha = 0.85) +
+  stat_ellipse(aes(color = Sex, linetype = Sex)) +
+  labs(title = "Olink measurements sex differences",
+       x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_manual(values = c("Female" = "gray40", "Male" = "darkorange")) +
+  scale_linetype_manual(values = c("Female" = "solid", "Male" = "dotted")) +
+  theme_bw() +
+  theme(axis.text = element_blank(),
+        axis.ticks = element_blank(),
+        panel.grid = element_blank(),
+        legend.title = element_blank(),
+        plot.title = element_text(hjust = 0.5))
+
+rm(pca_res, percentVar, pcaData)
+```
+
+In the PCA it might be that the number of dots is slightly smaller than actual samples, because the drop_na function removes every sample that has any NA values in one of the measurements. 
+
+## Table metadata
+
+```{r}
+# Summarize metadata in table. 
+table <- table1(~ Age +
+                  Sex +
+                  `Height (m)`+
+                  `Weight (kg)` +
+                  `BMI (kg/m2)` +
+                  DM_duration +
+                  `Hormonal anticonception` +
+                  `Heart attack` +
+                  `Macrovasculair disease` +
+                  Retinopathy +
+                  Nefropathy +
+                  Neuropathy +
+                  `Glucose (mmol/L)` +
+                  `HbA1c closest to inclusion date (mmol/mol)` +
+                  Injections +
+                  `Insulin type` +
+                  `Short-acting_insulin` +
+                  `Long-acting_insulin` +
+                  `Insulin units per day` +
+                  `Additional medication 1` +
+                  `Additional medication 2` +
+                  Smoking +
+                  `Neutrophils (%)` +
+                  `Lymphocytes (%)` +
+                  `Monocytes (%)` +
+                  `Eosinophils (%)` +
+                  `Basophils (%)` +
+                  `Seeded macrophages per 6-well well (x10^6)` +
+                  CRP +
+                  Glycaemic_burden +
+                  Glucose
+                | Phenotype
+                ,  data = unique_patients_Olink)
+table
+
+rm (table)
+```
+
+## Metadata differences 
+
+```{r}
+# Check distribution of metadata. 
+
+# Reshape the data to long format for facetting
+df_long <- unique_patients_Olink %>% 
+  rename(HbA1c = `HbA1c closest to inclusion date (mmol/mol)`) %>% 
+  rename(BMI = `BMI (kg/m2)`) %>%
+  pivot_longer(
+    cols = c(Age, BMI, HbA1c), 
+    names_to = "variable", 
+    values_to = "value"
+  )
+
+# Create the combined histogram plot
+ggplot(df_long, aes(x = value)) +
+  geom_histogram(bins = 30, fill = "skyblue", color = "black") + 
+  facet_wrap(~ variable, scales = "free_x") + 
+  theme_bw() +
+  labs(title = "Distribution of Age, BMI, and HbA1c", 
+       x = "Measurement", 
+       y = "Frequency") +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.1))) # move bars to the the bottom, but 10% buffer at top. 
+  theme(strip.text = element_text(size = 8))
+
+ggsave(filename = path(path1, "output/Olink_Histograms_Metadata.svg"), height = 3, width = 5, units = "in")
+
+```
+
+```{r}
+# calculate significant differences in metadata between the two phenotypes. 
+options(digits = 15)
+
+# BMI (t-test)
+subset_data <- unique_patients_Olink[unique_patients_Olink$Phenotype %in% c("HC", "DM"), ]
+t_test_result <- t.test(`BMI (kg/m2)` ~ Phenotype, data = subset_data, subset = Phenotype %in% c("HC", "DM"))
+print(t_test_result$p.value) 
+
+# Age (t-test)
+subset_data <- unique_patients_Olink[unique_patients_Olink$Phenotype %in% c("HC", "DM"), ]
+t_test_result <- t.test(Age ~ Phenotype, data = subset_data, subset = Phenotype %in% c("HC", "DM"))
+print(t_test_result$p.value) 
+
+# Sex (Fisher's Exact Test for categorical data) 
+# fisher exact test is better for small sample size (<30 samples) compared to chi square test.  
+subset_data <- unique_patients_Olink[unique_patients_Olink$Phenotype %in% c("HC", "DM"), ]
+contingency_table <- table(subset_data$Sex, subset_data$Phenotype)
+fisher_result <- fisher.test(contingency_table)
+print(fisher_result)
+
+
+rm(subset_data, t_test_result, contingency_table, fisher_result)
+```
+
+## Volcano
+
+To calculate the log2 fold change, the MEAN of the measurements was used, because it is standard practice to refer to the mean when plotting log2FC even though the data is not normally distributed. The Wilcoxon test based on ranks is appropriate for the non-parametric data. 
+
+
+### Uninfected: DM vs HC
+
+Exact p-values could not be computed for IL-2 and IFNy, because of ties in the data (concentrations are so low that they do not differ). 
+
+```{r}
+# Labeling comparison.
+comparison <- "Uninfected: DM vs HC"
+
+# Preparing data.
+filtered_data <- olink_data_meta_qc_final |> 
+  filter(Condition == "Uninfected",
+         Phenotype %in% c("HC", "DM"),
+         !is.na(Quantified_value))
+
+# Calculating log2FC for each metabolite.
+logFC_df <- filtered_data |> 
+  group_by(Assay, Phenotype) |> 
+  summarize(Mean_Conc = mean(Quantified_value)) |> 
+  pivot_wider(names_from = "Phenotype", values_from = "Mean_Conc") |> 
+  mutate(logFC = log2(`DM` / `HC`))
+
+# Running Wilcoxon signed rank test on each cytokine between phenotypes. 
+p_values <- filtered_data |> 
+  group_by(Assay) |> 
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Phenotype, paired = FALSE, p.adjust.method = "none") |> 
+                         broom::tidy())) |> 
+  unnest(c(out))
+
+# Plotting volcano plot for all cytokines.
+tmp <- logFC_df |> 
+  left_join(p_values, by = "Assay") |> 
+  select(-(group1:group2)) |> 
+  ungroup() |> 
+  mutate(p.adj = p.adjust(p.value, method = "fdr"),
+         `-log10P` = -log10(p.adj),
+         signif = case_when(p.adj < 0.05 ~ "Significant",
+                            TRUE ~ "Non-significant"))
+
+labels <- tmp |> 
+  filter(p.adj < 0.05)
+
+tmp |> 
+  ggplot(aes(x = logFC, y = `-log10P`)) +
+  geom_vline(xintercept = 0) +
+  geom_hline(yintercept = -log10(0.05), alpha = 0.5, color = "darkred", linetype = 2) +
+  geom_point(aes(color = signif), show.legend = F) +
+  ggrepel::geom_text_repel(data = labels, aes(label = Assay), size = 3) +
+  scale_y_continuous(limits = c(0, 8), expand = expansion(mult = c(0, 0.05))) + # limits added after seeing maximum p value and FC without limits in other volcanos
+  scale_x_continuous(limits = c(-2, 9)) +
+  scale_color_discrete(limits = c("Significant", "Non-significant"), type = c("red2", "gray")) +
+  labs(title = comparison,
+       y = "-log10(adjusted p-value)",
+       x = "log2FC") +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5),
+        legend.title = element_blank(),
+        panel.grid = element_blank())
+
+ggsave(filename = path(path1, "output/Olink_Volcano_DM_vs_HC_Uninfected.svg"), height = 4, width = 4, units = "in")
+
+```
+
+### Infected: DM vs HC
+
+Exact p-values could not be computed for CXCL8, CCL4, and CCL3, because of ties in the data (concentrations are so low that they do not differ).
+
+```{r}
+# Labeling comparison.
+comparison <- "Infected: DM vs HC"
+
+# Preparing data.
+filtered_data <- olink_data_meta_qc_final |> 
+  filter(Condition == "Infected",
+         Phenotype %in% c("HC", "DM"),
+         !is.na(Quantified_value))
+
+# Calculating log2FC for each metabolite.
+logFC_df <- filtered_data |> 
+  group_by(Assay, Phenotype) |> 
+  summarize(Mean_Conc = mean(Quantified_value)) |> 
+  pivot_wider(names_from = "Phenotype", values_from = "Mean_Conc") |> 
+  mutate(logFC = log2(`DM` / `HC`))
+
+# Running Wilcoxon signed rank test on each cytokine between phenotypes. 
+p_values <- filtered_data |> 
+  group_by(Assay) |> 
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Phenotype, paired = FALSE, p.adjust.method = "none") |> 
+                         broom::tidy())) |> 
+  unnest(c(out))
+
+# Plotting volcano plot for all cytokines.
+tmp <- logFC_df |> 
+  left_join(p_values, by = "Assay") |> 
+  select(-(group1:group2)) |> 
+  ungroup() |> 
+  mutate(p.adj = p.adjust(p.value, method = "fdr"),
+         `-log10P` = -log10(p.adj),
+         signif = case_when(p.adj < 0.05 ~ "Significant",
+                            TRUE ~ "Non-significant"))
+
+labels <- tmp |> 
+  filter(p.adj < 0.05)
+
+tmp |> 
+  ggplot(aes(x = logFC, y = `-log10P`)) +
+  geom_vline(xintercept = 0) +
+  geom_hline(yintercept = -log10(0.05), alpha = 0.5, color = "darkred", linetype = 2) +
+  geom_point(aes(color = signif), show.legend = F) +
+  ggrepel::geom_text_repel(data = labels, aes(label = Assay), size = 3) +
+  scale_y_continuous(limits = c(0, 8), expand = expansion(mult = c(0, 0.05))) + # limits added after seeing maximum p value and FC without limits in other volcanos
+  scale_x_continuous(limits = c(-2, 9)) +
+  scale_color_discrete(limits = c("Significant", "Non-significant"), type = c("red2", "gray")) +
+  labs(title = comparison,
+       y = "-log10(adjusted p-value)",
+       x = "log2FC") +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5),
+        legend.title = element_blank(),
+        panel.grid = element_blank())
+
+ggsave(filename = path(path1, "output/Olink_Volcano_DM_vs_HC_Infected.svg"), height = 4, width = 4, units = "in")
+
+```
+
+### HC: uninfected vs infected
+
+Paired testing is applied here, because uninfected and infected cells are from the same person.
+
+```{r}
+# Labeling comparison.
+comparison <- "HC: infected vs uninfected"
+
+# Preparing data.
+filtered_data <- olink_data_meta_qc_final |> 
+  filter(Condition %in% c("Uninfected", "Infected"),
+         Phenotype %in% c("HC"),
+         !is.na(Quantified_value))
+
+# Filtering to exclude measurements of cytokines that didn't have both conditions for a patient.
+both_timepoint <- filtered_data |> 
+  select(ParticipantID, Assay, Condition) |> 
+  unique() |> 
+  group_by(ParticipantID, Assay) |> 
+  summarize(N = n()) |> 
+  filter(N == 2)
+
+filtered_data <- filtered_data |> 
+  left_join(both_timepoint, by = c("ParticipantID", "Assay")) |> 
+  filter(N == 2) |> 
+  select(-N)
+
+ccl3 <- filtered_data |> 
+  filter(Assay == "CCL3")  |> 
+  mutate(rank_value = rank(Quantified_value)) |> 
+  select(SampleID, Condition, CCL3 = Assay, CCL3_value = Quantified_value, CCL3_rank = rank_value)
+
+ccl4 <- filtered_data |> 
+  filter(Assay == "CCL4") |> 
+  mutate(rank_value = rank(Quantified_value)) |> 
+  select(SampleID, Condition, CCL4 = Assay, CCL4_value = Quantified_value, CCL4_rank = rank_value)
+
+tmp  <- ccl3 |> left_join(ccl4)
+
+tmp |> 
+  ggplot(aes(CCL3_rank, CCL4_rank, color = Condition)) +
+  geom_point()
+
+
+# Calculating log2FC for each metabolite.
+logFC_df <- filtered_data |> 
+  group_by(Assay, Condition) |> 
+  summarize(Mean_Conc = mean(Quantified_value)) |> 
+  pivot_wider(names_from = "Condition", values_from = "Mean_Conc") |> 
+  mutate(logFC = log2(`Infected` / `Uninfected`))
+
+# Running Wilcoxon signed rank test on each cytokine between phenotypes. 
+p_values <- filtered_data |> 
+  group_by(Assay) |> 
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Condition, paired = TRUE, p.adjust.method = "none") |> 
+                         broom::tidy())) |> 
+  unnest(c(out))
+
+# Plotting volcano plot for all cytokines.
+tmp <- logFC_df |> 
+  left_join(p_values, by = "Assay") |> 
+  select(-(group1:group2)) |> 
+  ungroup() |> 
+  mutate(p.adj = p.adjust(p.value, method = "fdr"),
+         `-log10P` = -log10(p.adj),
+         signif = case_when(p.adj < 0.05 ~ "Significant",
+                            TRUE ~ "Non-significant"))
+
+labels <- tmp |> 
+  filter(p.adj < 0.05)
+
+tmp |> 
+  ggplot(aes(x = logFC, y = `-log10P`)) +
+  geom_vline(xintercept = 0) +
+  geom_hline(yintercept = -log10(0.05), alpha = 0.5, color = "darkred", linetype = 2) +
+  geom_point(aes(color = signif), show.legend = F) +
+  ggrepel::geom_text_repel(data = labels, aes(label = Assay), size = 3) +
+  scale_y_continuous(limits = c(0, 4.5), expand = expansion(mult = c(0, 0.05))) + # limits added after seeing maximum p value and FC without limits
+  scale_x_continuous(limits = c(-2, 10)) +
+  scale_color_discrete(limits = c("Significant", "Non-significant"), type = c("blue4", "gray")) +
+  labs(title = comparison,
+       y = "-log10(adjusted p-value)",
+       x = "log2FC") +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5),
+        legend.title = element_blank(),
+        panel.grid = element_blank())
+
+ggsave(filename = path(path1, "output/Olink_Volcano_Infected_vs_Uninfected_HC.svg"), height = 4, width = 4, units = "in")
+
+```
+
+### DM: infected vs uninfected
+
+Paired testing is applied here, because uninfected and infected cells are from the same person. 
+
+```{r}
+# Labeling comparison.
+comparison <- "DM: infected vs uninfected"
+
+# Preparing data.
+filtered_data <- olink_data_meta_qc_final |> 
+  filter(Condition %in% c("Uninfected", "Infected"),
+         Phenotype %in% c("DM"),
+         !is.na(Quantified_value))
+
+# Filtering to exclude measurements of cytokines that didn't have both conditions for a patient.
+both_timepoint <- filtered_data |> 
+  select(ParticipantID, Assay, Condition) |> 
+  unique() |> 
+  group_by(ParticipantID, Assay) |> 
+  summarize(N = n()) |> 
+  filter(N == 2)
+
+filtered_data <- filtered_data |> 
+  left_join(both_timepoint, by = c("ParticipantID", "Assay")) |> 
+  filter(N == 2) |> 
+  select(-N)
+
+
+# Calculating log2FC for each metabolite.
+logFC_df <- filtered_data |> 
+  group_by(Assay, Condition) |> 
+  summarize(Mean_Conc = mean(Quantified_value)) |> 
+  pivot_wider(names_from = "Condition", values_from = "Mean_Conc") |> 
+  mutate(logFC = log2(`Infected` / `Uninfected`))
+
+# Running Wilcoxon signed rank test on each cytokine between phenotypes. 
+p_values <- filtered_data |> 
+  group_by(Assay) |> 
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Condition, paired = T, p.adjust.method = "none") |> 
+                         broom::tidy())) |> 
+  unnest(c(out))
+
+# Plotting volcano plot for all cytokines.
+tmp <- logFC_df |> 
+  left_join(p_values, by = "Assay") |> 
+  select(-(group1:group2)) |> 
+  ungroup() |> 
+  mutate(p.adj = p.adjust(p.value, method = "fdr"),
+         `-log10P` = -log10(p.adj),
+         signif = case_when(p.adj < 0.05 ~ "Significant",
+                            TRUE ~ "Non-significant"))
+
+labels <- tmp |> 
+  filter(p.adj < 0.05)
+
+tmp |> 
+  ggplot(aes(x = logFC, y = `-log10P`)) +
+  geom_vline(xintercept = 0) +
+  geom_hline(yintercept = -log10(0.05), alpha = 0.5, color = "darkred", linetype = 2) +
+  geom_point(aes(color = signif), show.legend = F) +
+  ggrepel::geom_text_repel(data = labels, aes(label = Assay), size = 3) +
+  scale_y_continuous(limits = c(0, 4.5), expand = expansion(mult = c(0, 0.05))) + # limits added after seeing maximum p value and FC without limits
+  scale_x_continuous(limits = c(-2, 9)) +
+  scale_color_discrete(limits = c("Significant", "Non-significant"), type = c("deeppink3", "gray")) +
+  labs(title = comparison,
+       y = "-log10(adjusted p-value)",
+       x = "log2FC") +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5),
+        legend.title = element_blank(),
+        panel.grid = element_blank())
+
+ggsave(filename = path(path1, "output/Olink_Volcano_Infected_vs_Uninfected_DM.svg"), height = 4, width = 4, units = "in")
+
+
+
+#rm(logFC_df, p_values, labels, filtered_data)
+
+```
+
+## Combined Volcano
+
+The comparisons between uninfected and infected condition from HC and DM are combined here to elucidate in one figure for which cytokines the change is different. 
+
+```{r}
+# Infected vs uninfected condition DM vs HC
+
+### Preparing data for HCs. 
+filtered_data <- olink_data_meta_qc_final |> 
+  filter(Phenotype == "HC",
+         !is.na(Quantified_value))
+
+# Filtering to exclude measurements of biomarkers that didn't have both conditions (uninfected and infected) for a participant. 
+# --> but these should be none here, but does not hurt to do as well. 
+both_timepoint <- filtered_data |> 
+  select(ParticipantID, Assay, Condition) |> 
+  unique() |> 
+  group_by(ParticipantID, Assay) |> 
+  summarize(N = n()) |> 
+  filter(N == 2)
+
+filtered_data <- filtered_data |> 
+  left_join(both_timepoint, by = c("ParticipantID", "Assay")) |> 
+  filter(N == 2) |> 
+  select(-N)
+
+# Calculating log2FC for each cytokine.
+log2FC_df <- filtered_data |> 
+  group_by(Assay, Condition) |> 
+  summarize(Mean_Conc = mean(Quantified_value)) |> 
+  pivot_wider(names_from = "Condition", values_from = "Mean_Conc") |> 
+  mutate(logFC = log2(`Infected` / `Uninfected`))
+
+# Running Wilcoxon signed rank test on each metabolite between timepoints.
+p_values <- filtered_data |> 
+  group_by(Assay) |> 
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Condition, paired = TRUE, p.adjust.method = "none") |> 
+                         broom::tidy())) |> 
+  unnest(c(out))
+
+HC_res <- log2FC_df |> 
+  left_join(p_values |> select(Assay, p.value), by = "Assay") |> 
+  mutate(Group = "HC")
+
+
+
+### Preparing data for DM.
+filtered_data <- olink_data_meta_qc_final |> 
+  filter(Phenotype == "DM",
+         !is.na(Quantified_value))
+
+# Di I need this filter step - no? 
+# Filtering to exclude measurements of biomarkers that didn't have both conditions (uninfected and infected) for a participant. --> but these should be none. 
+both_timepoint <- filtered_data |> 
+  select(ParticipantID, Assay, Condition) |> 
+  unique() |> 
+  group_by(ParticipantID, Assay) |> 
+  summarize(N = n()) |> 
+  filter(N == 2)
+
+filtered_data <- filtered_data |> 
+  left_join(both_timepoint, by = c("ParticipantID", "Assay")) |> 
+  filter(N == 2) |> 
+  select(-N)
+
+# Calculating log2FC for each cytokine.
+log2FC_df <- filtered_data |> 
+  group_by(Assay, Condition) |> 
+  summarize(Mean_Conc = mean(Quantified_value)) |> 
+  pivot_wider(names_from = "Condition", values_from = "Mean_Conc") |> 
+  mutate(logFC = log2(`Infected` / `Uninfected`))
+
+# Running Wilcoxon signed rank test on each metabolite between timepoints.
+p_values <- filtered_data |> 
+  group_by(Assay) |> 
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Condition, paired = TRUE, p.adjust.method = "none") |> 
+                         broom::tidy())) |> 
+  unnest(c(out))
+
+DM_res <- log2FC_df |> 
+  left_join(p_values |> select(Assay, p.value), by = "Assay") |> 
+  mutate(Group = "DM")
+
+
+# Combine results from HC and DM. 
+combined_res <- rbind(HC_res, DM_res)
+
+tmp <- combined_res |>
+  ungroup() |> 
+  select(Assay, logFC, p.value, Group) |> 
+  pivot_wider(names_from = Group, values_from = c(logFC, p.value)) |> 
+  mutate(p.adj_HC = p.adjust(p.value_HC, method = "fdr"),
+         `p.adj_DM` = p.adjust(`p.value_DM`, method = "fdr"),
+         Significance = case_when(p.adj_HC < 0.05 & `p.adj_DM` < 0.05 ~ "Significant in both",
+                                  p.adj_HC < 0.05 & `p.adj_DM` > 0.05 ~ "Significant in HC",
+                                  p.adj_HC > 0.05 & `p.adj_DM` < 0.05 ~ "Significant in DM",
+                                  TRUE ~ "Not significant"))
+
+labels <- tmp |> 
+  filter(Significance != "Not significant")
+
+
+sig_colors <- c(
+  "Not significant"     = "gray",
+  "Significant in both" = "darkorange2",
+  "Significant in HC"   = "blue4",
+  "Significant in DM"   = "deeppink3")
+
+# Set Significance as a factor with the same order
+tmp$Significance <- factor(tmp$Significance, levels = names(sig_colors))
+
+
+tmp |> 
+  ggplot(aes(x = logFC_HC, y = `logFC_DM`, color = Significance)) +
+  geom_hline(yintercept = 0) +
+  geom_vline(xintercept = 0) +
+  geom_abline(slope = 1, color = "gray") +
+  geom_point(size = 2, alpha = 1) +
+  ggrepel::geom_text_repel(data = labels, aes(label = Assay), size = 3, max.overlaps = Inf, show.legend = F) +
+  scale_x_continuous(limits = c(-max(abs(combined_res$logFC)), max(abs(combined_res$logFC)))) +
+  scale_y_continuous(limits = c(-max(abs(combined_res$logFC)), max(abs(combined_res$logFC)))) +
+  scale_color_manual(values = sig_colors) +
+  labs(x = "HC\nlog2FC",
+       y = "DM\nlog2FC",
+       title = "Infected vs uninfected macrophages") +
+  theme_bw() +
+  theme(legend.title = element_blank(),
+        plot.title = element_text(hjust = 0.5))
+
+tmp |> 
+  ggplot(aes(x = logFC_HC, y = `logFC_DM`, color = Significance)) +
+  geom_hline(yintercept = 0) +
+  geom_vline(xintercept = 0) +
+  geom_abline(slope = 1, color = "gray") +
+  geom_point(size = 2, alpha = 0.75) +
+  ggrepel::geom_text_repel(data = labels, aes(label = Assay), size = 3, max.overlaps = Inf, show.legend = F) +
+  scale_x_continuous(limits = c(-max(abs(combined_res$logFC)), max(abs(combined_res$logFC)))) +
+  scale_y_continuous(limits = c(-max(abs(combined_res$logFC)), max(abs(combined_res$logFC)))) +
+  scale_color_manual(values = sig_colors) +
+  labs(x = "HC\nlog2FC",
+       y = "DM\nlog2FC",
+       title = "Infected vs uninfected macrophages") +
+  theme_bw() +
+  theme(
+    legend.title = element_blank(),
+    plot.title = element_text(hjust = 0.5),
+    legend.position = "bottom",               # Move legend to the bottom
+    legend.direction = "vertical")    # Add extra space at the bottom
+
+
+ggsave(filename = path(path1, "output/Olink_comined_Volcano.svg"), height = 5, width = 3.6, units = "in")
+
+rm(HC_res, DM_res, labels, p_values, log2FC_df, filtered_data, both_timepoint)
+```
+
+
+```{r}
+### Excluding DM14 because IFNy levels decrease upon infection. --> this is not used in manuscript
+
+# Infected vs uninfected condition DM vs HC
+
+### Preparing data for HCs. 
+filtered_data <- olink_data_meta_qc_final |> 
+  filter(Phenotype == "HC",
+         !is.na(Quantified_value))
+
+# Filtering to exclude measurements of biomarkers that didn't have both conditions (uninfected and infected) for a participant. 
+# --> but these should be none here, but does not hurt to do as well. 
+both_timepoint <- filtered_data |> 
+  select(ParticipantID, Assay, Condition) |> 
+  unique() |> 
+  group_by(ParticipantID, Assay) |> 
+  summarize(N = n()) |> 
+  filter(N == 2)
+
+filtered_data <- filtered_data |> 
+  left_join(both_timepoint, by = c("ParticipantID", "Assay")) |> 
+  filter(N == 2) |> 
+  select(-N)
+
+# Calculating log2FC for each cytokine.
+log2FC_df <- filtered_data |> 
+  group_by(Assay, Condition) |> 
+  summarize(Mean_Conc = mean(Quantified_value)) |> 
+  pivot_wider(names_from = "Condition", values_from = "Mean_Conc") |> 
+  mutate(logFC = log2(`Infected` / `Uninfected`))
+
+# Running Wilcoxon signed rank test on each metabolite between timepoints.
+p_values <- filtered_data |> 
+  group_by(Assay) |> 
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Condition, paired = TRUE, p.adjust.method = "none") |> 
+                         broom::tidy())) |> 
+  unnest(c(out))
+
+HC_res <- log2FC_df |> 
+  left_join(p_values |> select(Assay, p.value), by = "Assay") |> 
+  mutate(Group = "HC")
+
+
+
+### Preparing data for DM.
+filtered_data <- olink_data_meta_qc_final |> 
+  filter(Phenotype == "DM",
+         !is.na(Quantified_value),
+         !SampleID %in% c("DM14-", "DM14+")) # exlcuding DM14
+
+# Di I need this filter step - no? 
+# Filtering to exclude measurements of biomarkers that didn't have both conditions (uninfected and infected) for a participant. --> but these should be none. 
+both_timepoint <- filtered_data |> 
+  select(ParticipantID, Assay, Condition) |> 
+  unique() |> 
+  group_by(ParticipantID, Assay) |> 
+  summarize(N = n()) |> 
+  filter(N == 2)
+
+filtered_data <- filtered_data |> 
+  left_join(both_timepoint, by = c("ParticipantID", "Assay")) |> 
+  filter(N == 2) |> 
+  select(-N)
+
+# Calculating log2FC for each cytokine.
+log2FC_df <- filtered_data |> 
+  group_by(Assay, Condition) |> 
+  summarize(Mean_Conc = mean(Quantified_value)) |> 
+  pivot_wider(names_from = "Condition", values_from = "Mean_Conc") |> 
+  mutate(logFC = log2(`Infected` / `Uninfected`))
+
+# Running Wilcoxon signed rank test on each metabolite between timepoints.
+p_values <- filtered_data |> 
+  group_by(Assay) |> 
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Condition, paired = TRUE, p.adjust.method = "none") |> 
+                         broom::tidy())) |> 
+  unnest(c(out))
+
+DM_res <- log2FC_df |> 
+  left_join(p_values |> select(Assay, p.value), by = "Assay") |> 
+  mutate(Group = "DM")
+
+
+# Combine results from HC and DM. 
+combined_res <- rbind(HC_res, DM_res)
+
+tmp <- combined_res |>
+  ungroup() |> 
+  select(Assay, logFC, p.value, Group) |> 
+  pivot_wider(names_from = Group, values_from = c(logFC, p.value)) |> 
+  mutate(p.adj_HC = p.adjust(p.value_HC, method = "fdr"),
+         `p.adj_DM` = p.adjust(`p.value_DM`, method = "fdr"),
+         Significance = case_when(p.adj_HC < 0.05 & `p.adj_DM` < 0.05 ~ "Significant in both",
+                                  p.adj_HC < 0.05 & `p.adj_DM` > 0.05 ~ "Significant in HC",
+                                  p.adj_HC > 0.05 & `p.adj_DM` < 0.05 ~ "Significant in DM",
+                                  TRUE ~ "Not significant"))
+
+labels <- tmp |> 
+  filter(Significance != "Not significant")
+
+tmp |> 
+  ggplot(aes(x = logFC_HC, y = `logFC_DM`, color = Significance)) +
+  geom_hline(yintercept = 0) +
+  geom_vline(xintercept = 0) +
+  geom_abline(slope = 1, color = "gray") +
+  geom_point(size = 2, alpha = 1) +
+  ggrepel::geom_text_repel(data = labels, aes(label = Assay), size = 3, max.overlaps = Inf, show.legend = F) +
+  scale_x_continuous(limits = c(-max(abs(combined_res$logFC)), max(abs(combined_res$logFC)))) +
+  scale_y_continuous(limits = c(-max(abs(combined_res$logFC)), max(abs(combined_res$logFC)))) +
+  scale_color_manual(values = sig_colors) +
+  labs(x = "HC\nlog2FC",
+       y = "DM\nlog2FC",
+       title = "Infected vs uninfected macrophages") +
+  theme_bw() +
+  theme(legend.title = element_blank(),
+        plot.title = element_text(hjust = 0.5))
+
+tmp |> 
+  ggplot(aes(x = logFC_HC, y = `logFC_DM`, color = Significance)) +
+  geom_hline(yintercept = 0) +
+  geom_vline(xintercept = 0) +
+  geom_abline(slope = 1, color = "gray") +
+  geom_point(size = 2, alpha = 0.9) +
+  ggrepel::geom_text_repel(data = labels, aes(label = Assay), size = 3, max.overlaps = Inf, show.legend = F) +
+  scale_x_continuous(limits = c(-max(abs(combined_res$logFC)), max(abs(combined_res$logFC)))) +
+  scale_y_continuous(limits = c(-max(abs(combined_res$logFC)), max(abs(combined_res$logFC)))) +
+  scale_color_manual(values = sig_colors) +  
+  labs(x = "HC\nlog2FC",
+       y = "DM\nlog2FC",
+       title = "Infected vs uninfected macrophages") +
+  theme_bw() +
+  theme(
+    legend.title = element_blank(),
+    plot.title = element_text(hjust = 0.5),
+    legend.position = "bottom",               # Move legend to the bottom
+    legend.direction = "vertical")    # Add extra space at the bottom
+
+
+ggsave(filename = path(path1, "output/Olink_comined_Volcano_excl_DM14.svg"), height = 5, width = 3.6, units = "in")
+
+rm(HC_res, DM_res, labels, p_values, log2FC_df, filtered_data, both_timepoint)
+
+```
+
+## Boxplot 
+
+```{r}
+# For unique ParticipantIDs, mutate phenotype to a factor. 
+unique_patients_Olink <- unique_patients_Olink |>
+  mutate(Phenotype = factor(Phenotype, levels = c("DM", "HC")))
+
+#colnames(unique_patients_Olink)
+
+# Select rows and only unique rows, number of rows in that group is counted and filtered for participants who have exactly two distinct rows. --> should be all of them. 
+both_conditions <- olink_data_meta_qc_final |> 
+  select(ParticipantID, Assay, Condition, Phenotype) |> 
+  unique() |> 
+  group_by(ParticipantID, Assay) |> 
+  summarize(N = n()) |> 
+  filter(N == 2)
+
+```
+
+```{r}
+# TNF
+olink_data_meta_qc_final |> 
+  mutate(Phenotype = factor(Phenotype, levels = c("HC", "DM")),
+         Condition = factor(Condition, levels = c("Uninfected", "Infected"))) |>
+  filter(ParticipantID %in% both_conditions$ParticipantID,
+         Assay %in% c("TNF")) |> 
+  ggplot(aes(x = Condition, y = Quantified_value, color = Phenotype)) +
+  geom_boxplot() +
+  geom_point() +
+  geom_line(aes(group = Condition), stat = "summary", fun = "mean") +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.1))) +
+  facet_wrap(~ Phenotype) +
+  labs(y = "TNF (pg/mL)") + 
+  scale_color_manual(values = c("deeppink3", "blue4")) +
+  theme_bw() +
+  theme(axis.title.x = element_blank(),
+        legend.title = element_blank()) 
+
+ggsave(filename = path(path1, "output/Boxplot_TNF.svg"), height = 4, width = 6, units = "in") 
+
+
+
+###
+
+
+# Calculate and print the mean value for each condition (Condition + Phenotype)
+mean_values <- olink_data_meta_qc_final |> 
+  mutate(Phenotype = factor(Phenotype, levels = c("HC", "DM")),
+         Condition = factor(Condition, levels = c("Uninfected", "Infected"))) |> 
+  filter(ParticipantID %in% both_conditions$ParticipantID,
+         Assay %in% c("TNF")) |> 
+  group_by(Condition, Phenotype) |> 
+  summarize(Mean_TNF = median(Quantified_value, na.rm = TRUE), .groups = 'drop')
+
+# Print the calculated mean values
+print(mean_values)
+```
+
+```{r}
+# IL-10.
+olink_data_meta_qc_final |> 
+  mutate(Phenotype = factor(Phenotype, levels = c("HC", "DM")),
+         Condition = factor(Condition, levels = c("Uninfected", "Infected"))) |>
+  filter(ParticipantID %in% both_conditions$ParticipantID,
+         Assay %in% c("IL-10")) |> 
+  ggplot(aes(x = Condition, y = Quantified_value, color = Phenotype)) +
+  geom_boxplot() +
+  geom_point() +
+  geom_line(aes(group = Condition), stat = "summary", fun = "mean") +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.1))) +
+  facet_wrap(~ Phenotype) +
+  labs(y = "IL-10 (pg/mL)") + 
+  scale_color_manual(values = c("deeppink3", "blue4")) +
+  theme_bw() +
+  theme(axis.title.x = element_blank(),
+        legend.title = element_blank())
+
+ggsave(filename = path(path1, "output/Boxplot_IL10.svg"), height = 4, width = 4, units = "in")
+
+```
+
+```{r}
+# IFNy
+#table(olink_data_meta_qc_final$Assay)
+
+olink_data_meta_qc_final |> 
+  mutate(Phenotype = factor(Phenotype, levels = c("HC", "DM")),
+         Condition = factor(Condition, levels = c("Uninfected", "Infected"))) |>
+  filter(ParticipantID %in% both_conditions$ParticipantID,
+         Assay %in% c("IFNγ")) |> 
+  ggplot(aes(x = Condition, y = Quantified_value, color = Phenotype)) +
+  geom_boxplot() +
+  geom_point() +
+  geom_text(aes(label = ParticipantID), vjust = -0.5, size = 3, show.legend = FALSE) +  # Add labels to the points
+  geom_line(aes(group = Condition), stat = "summary", fun = "mean") +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.1))) +
+  facet_wrap(~ Phenotype) +
+  labs(y = "IFNγ (pg/mL)") + 
+  scale_color_manual(values = c("deeppink3", "blue4")) +
+  theme_bw() +
+  theme(axis.title.x = element_blank(),
+        legend.title = element_blank())
+
+ggsave(filename = path(path1, "output/Boxplot_IFNy.svg"), height = 4, width = 6, units = "in")
+
+
+###
+# Calculate and print the mean value for each condition (Condition + Phenotype)
+median_values <- olink_data_meta_qc_final |> 
+  mutate(Phenotype = factor(Phenotype, levels = c("HC", "DM")),
+         Condition = factor(Condition, levels = c("Uninfected", "Infected"))) |> 
+  filter(ParticipantID %in% both_conditions$ParticipantID,
+         Assay %in% c("IFNγ")) |> 
+  group_by(Condition, Phenotype) |> 
+  summarize(Mean_TNF = median(Quantified_value, na.rm = TRUE), .groups = 'drop')
+
+# Print the calculated mean values
+print(median_values)
+```
+
+```{r}
+# IL-6
+
+olink_data_meta_qc_final |> 
+  mutate(Phenotype = factor(Phenotype, levels = c("HC", "DM")),
+         Condition = factor(Condition, levels = c("Uninfected", "Infected"))) |>
+  filter(ParticipantID %in% both_conditions$ParticipantID,
+         Assay %in% c("IL-6")) |> 
+  ggplot(aes(x = Condition, y = Quantified_value, color = Phenotype)) +
+  geom_boxplot() +
+  geom_point() +
+  geom_text(aes(label = ParticipantID), vjust = -0.5, size = 3, show.legend = FALSE) +  # Add labels to the points
+  geom_line(aes(group = Condition), stat = "summary", fun = "mean") +
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.1))) +
+  facet_wrap(~ Phenotype) +
+  labs(y = "IL-6 (pg/mL)") + 
+  scale_color_manual(values = c("deeppink3", "blue4")) +
+  theme_bw() +
+  theme(axis.title.x = element_blank(),
+        legend.title = element_blank())
+
+ggsave(filename = path(path1, "output/Boxplot_IL6.svg"), height = 4, width = 6, units = "in")
+
+```
+
+## Lineplot
+
+In the uninfected DM group, the highest IFNy level was from DM14, followed by DM03. Notably, IFNy level decreases upon infection for DM14. However, there is no reason to exclude this sample, because in the PCA plot it clusters together with the other samples. 
+
+```{r}
+### Preparing data for HC.
+filtered_data <- olink_data_meta_qc_final |>
+  filter(Phenotype == "HC",
+         !is.na(Quantified_value))
+
+# Filtering to exclude measurements of biomarkers that didn't have both infection conditions for a patient. --> but that should be none. 
+both_conditions <- filtered_data |>
+  select(ParticipantID, Assay, Condition) |>
+  unique() |>
+  group_by(ParticipantID, Assay) |>
+  summarize(N = n()) |>
+  filter(N == 2)
+
+filtered_data <- filtered_data |>
+  left_join(both_conditions, by = c("ParticipantID", "Assay")) |>
+  filter(N == 2) |>
+  select(-N)
+
+# Calculating log2FC for each metabolite.
+logFC_df <- filtered_data |>
+  group_by(Assay, Condition) |>
+  summarize(Mean_Conc = mean(Quantified_value)) |>
+  pivot_wider(names_from = "Condition", values_from = "Mean_Conc") |>
+  mutate(logFC = log2(`Infected` / `Uninfected`))
+
+# Running Wilcoxon signed rank test on each cytokine between conditions.
+p_values <- filtered_data |>
+  group_by(Assay) |>
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Condition, paired = TRUE, p.adjust.method = "none") |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+HC_res <- logFC_df |>
+  left_join(p_values |> select(Assay, p.value), by = "Assay") |>
+  mutate(Group = "HC")
+
+
+
+### Preparing data for DM.
+filtered_data <- olink_data_meta_qc_final |>
+  filter(Phenotype == "DM",
+         !is.na(Quantified_value))
+
+# Filtering to exclude measurements of biomarkers that didn't have both conditions for a patient.
+both_conditions <- filtered_data |>
+  select(ParticipantID, Assay, Condition) |>
+  unique() |>
+  group_by(ParticipantID, Assay) |>
+  summarize(N = n()) |>
+  filter(N == 2)
+
+filtered_data <- filtered_data |>
+  left_join(both_conditions, by = c("ParticipantID", "Assay")) |>
+  filter(N == 2) |>
+  select(-N)
+
+# Calculating log2FC for each metabolite.
+logFC_df <- filtered_data |>
+  group_by(Assay, Condition) |>
+  summarize(Mean_Conc = mean(Quantified_value)) |>
+  pivot_wider(names_from = "Condition", values_from = "Mean_Conc") |>
+  mutate(logFC = log2(`Infected` / `Uninfected`))
+
+# Running Wilcoxon signed rank test on each cytokine between conditions.
+p_values <- filtered_data |>
+  group_by(Assay) |>
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Condition, paired = TRUE, p.adjust.method = "none") |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+DM_res <- logFC_df |>
+  left_join(p_values |> select(Assay, p.value), by = "Assay") |>
+  mutate(Group = "DM")
+
+
+
+### combine data from HC and DM. 
+combined_res <- rbind(HC_res, DM_res)
+
+tmp <- olink_data_meta_qc_final |>
+  select(ParticipantID, Condition) |>
+  unique() |>
+  group_by(ParticipantID) |>
+  summarize(N = n()) |>
+  filter(N == 2) |>
+  pull(ParticipantID)
+
+tmp2 <- olink_data_meta_qc_final %>%
+  filter(ParticipantID %in% tmp) |>
+  group_by(Assay, Phenotype) |>
+  summarize(y.position = max(Quantified_value, na.rm = T))
+
+stat_join <- combined_res |>
+  ungroup() |>
+  select(Assay, p.value, Phenotype = Group) |>
+  pivot_wider(names_from = Phenotype, values_from = p.value) |>
+  mutate(HC = p.adjust(HC, method = "fdr"),
+         DM = p.adjust(DM, method = "fdr")) |>
+  pivot_longer(cols = !Assay, names_to = "Phenotype", values_to = "p.adj") |>
+  mutate(p.signif = case_when(p.adj > 0.05 ~ "",
+                              p.adj < 0.0001 ~ "****",
+                              p.adj < 0.001 ~ "***",
+                              p.adj < 0.01 ~ "**",
+                              p.adj < 0.05 ~ "*"),
+         group1 = "Uninfected",
+         group2 = "Infected") |>
+  left_join(tmp2, by = c("Assay", "Phenotype"))
+
+
+selected_cytokines  <- c("IFNγ")
+#seleected_cytokines2 <- ("TNF", "IL-6", "IL-1β")
+
+# Lineplot.
+olink_data_meta_qc_final |> 
+  filter(Assay %in% selected_cytokines,
+         ParticipantID %in% tmp) |> 
+  mutate(Condition = factor(Condition, levels = c("Uninfected", "Infected")),
+         Phenotype = factor(Phenotype, levels = c("HC", "DM"), labels = c("HC", "DM"))) |>  
+  ggpubr::ggpaired(x = "Condition",
+                   y = "Quantified_value",
+                   id = "ParticipantID",
+                   color = "Phenotype",
+                   facet.by = c("Assay", "Phenotype"),
+                   #scales = "free",
+                   width = 0.4,
+                   line.color = "lightgrey",
+                   line.alpha = 0.05,
+                   line.size = 0.4) +
+  scale_color_manual(values = c(HC = "blue4", DM = "deeppink3")) +
+  stat_summary(fun = median, geom = "line", aes(group = 1), linewidth = 1, color = "black") +
+  
+  # Add p-value from stat_join
+  ggprism::add_pvalue(stat_join %>% filter(Assay %in% selected_cytokines) |> mutate(Phenotype = factor(Phenotype, levels = c("HC", "DM"), labels = c("HC", "DM"))),
+                      label = "p.signif",
+                      x = 1.5,
+                      remove.bracket = TRUE,
+                      label.size = 7) +
+  
+  scale_y_continuous(expand = expansion(mult = c(0.1, 0.2))) +
+  labs(y = "pg/mL") +
+  ggpubr::theme_classic2() +
+  theme(
+    axis.title.x = element_blank(),
+    axis.text = element_text(size = 10),       # Increase axis text size
+    axis.title.y = element_text(size = 13),    # Increase y-axis title size
+    strip.text = element_text(size = 13),      # Increase facet label text size
+    legend.text = element_text(size = 13),     # Increase legend text size
+    plot.title = element_text(size = 18),
+    legend.position = "none"   
+  )
+
+ggsave(filename = path(path1, "output/Olink_Lineplot_IFNy.svg"), height = 3.5, width = 3.75, units = "in")
+
+# TNF
+
+selected_cytokines  <- c("TNF")
+
+# Lineplot.
+olink_data_meta_qc_final |> 
+  filter(Assay %in% selected_cytokines,
+         ParticipantID %in% tmp) |> 
+  mutate(Condition = factor(Condition, levels = c("Uninfected", "Infected")),
+         Phenotype = factor(Phenotype, levels = c("HC", "DM"), labels = c("HC", "DM"))) |>  
+  ggpubr::ggpaired(x = "Condition",
+                   y = "Quantified_value",
+                   id = "ParticipantID",
+                   color = "Phenotype",
+                   facet.by = c("Assay", "Phenotype"),
+                   #scales = "free",
+                   width = 0.4,
+                   line.color = "lightgrey",
+                   line.alpha = 0.05,
+                   line.size = 0.4) +
+  scale_color_manual(values = c(HC = "blue4", DM = "deeppink3")) +
+  stat_summary(fun = median, geom = "line", aes(group = 1), linewidth = 1, color = "black") +
+  
+  # Add p-value from stat_join
+  ggprism::add_pvalue(stat_join %>% filter(Assay %in% selected_cytokines) |> mutate(Phenotype = factor(Phenotype, levels = c("HC", "DM"), labels = c("HC", "DM"))),
+                      label = "p.signif",
+                      x = 1.5,
+                      remove.bracket = TRUE,
+                      label.size = 7) +
+  
+  scale_y_continuous(expand = expansion(mult = c(0.1, 0.2))) +
+  labs(y = "pg/mL") +
+  ggpubr::theme_classic2() +
+  theme(
+    axis.title.x = element_blank(),
+    axis.text = element_text(size = 10),       # Increase axis text size
+    axis.title.y = element_text(size = 13),    # Increase y-axis title size
+    strip.text = element_text(size = 13),      # Increase facet label text size
+    legend.text = element_text(size = 13),     # Increase legend text size
+    plot.title = element_text(size = 18),
+    legend.position = "none"   
+  )
+
+ggsave(filename = path(path1, "output/Olink_Lineplot_TNF.svg"), height = 3.5, width = 4, units = "in")
+
+
+#############
+
+# Excluding DM14 for supplementary material, because IFNy levels decrease in DM14 upon infection. 
+
+### Preparing data for HC.
+filtered_data <- olink_data_meta_qc_final |>
+  filter(Phenotype == "HC",
+         !is.na(Quantified_value))
+
+# Filtering to exclude measurements of biomarkers that didn't have both infection conditions for a patient.
+both_conditions <- filtered_data |>
+  select(ParticipantID, Assay, Condition) |>
+  unique() |>
+  group_by(ParticipantID, Assay) |>
+  summarize(N = n()) |>
+  filter(N == 2)
+
+filtered_data <- filtered_data |>
+  left_join(both_conditions, by = c("ParticipantID", "Assay")) |>
+  filter(N == 2) |>
+  select(-N)
+
+# Calculating log2FC for each metabolite.
+logFC_df <- filtered_data |>
+  group_by(Assay, Condition) |>
+  summarize(Mean_Conc = mean(Quantified_value)) |>
+  pivot_wider(names_from = "Condition", values_from = "Mean_Conc") |>
+  mutate(logFC = log2(`Infected` / `Uninfected`))
+
+# Running Wilcoxon signed rank test on each cytokine between conditions.
+p_values <- filtered_data |>
+  group_by(Assay) |>
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Condition, paired = TRUE, p.adjust.method = "none") |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+HC_res <- logFC_df |>
+  left_join(p_values |> select(Assay, p.value), by = "Assay") |>
+  mutate(Group = "HC")
+
+
+
+### Preparing data for DM.
+filtered_data <- olink_data_meta_qc_final |>
+  filter(Phenotype == "DM",
+         !is.na(Quantified_value),
+         !SampleID %in% c("DM14-", "DM14+")) # Excluding DM14-, because ifny goes down upon infection
+
+# Filtering to exclude measurements of biomarkers that didn't have both conditions for a patient.
+both_conditions <- filtered_data |>
+  select(ParticipantID, Assay, Condition) |>
+  unique() |>
+  group_by(ParticipantID, Assay) |>
+  summarize(N = n()) |>
+  filter(N == 2)
+
+filtered_data <- filtered_data |>
+  left_join(both_conditions, by = c("ParticipantID", "Assay")) |>
+  filter(N == 2) |>
+  select(-N)
+
+# Calculating log2FC for each metabolite.
+logFC_df <- filtered_data |>
+  group_by(Assay, Condition) |>
+  summarize(Mean_Conc = mean(Quantified_value)) |>
+  pivot_wider(names_from = "Condition", values_from = "Mean_Conc") |>
+  mutate(logFC = log2(`Infected` / `Uninfected`))
+
+# Running Wilcoxon signed rank test on each cytokine between conditions.
+p_values <- filtered_data |>
+  group_by(Assay) |>
+  summarize(out = list(pairwise.wilcox.test(Quantified_value, Condition, paired = TRUE, p.adjust.method = "none") |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+DM_res <- logFC_df |>
+  left_join(p_values |> select(Assay, p.value), by = "Assay") |>
+  mutate(Group = "DM")
+
+
+
+### Combine data from HC and DM. 
+combined_res <- rbind(HC_res, DM_res)
+
+tmp <- olink_data_meta_qc_final |>
+  select(ParticipantID, Condition) |>
+  unique() |>
+  group_by(ParticipantID) |>
+  summarize(N = n()) |>
+  filter(N == 2) |>
+  pull(ParticipantID)
+
+tmp2 <- olink_data_meta_qc_final %>%
+  filter(ParticipantID %in% tmp) |>
+  group_by(Assay, Phenotype) |>
+  summarize(y.position = max(Quantified_value, na.rm = T))
+
+stat_join <- combined_res |>
+  ungroup() |>
+  select(Assay, p.value, Phenotype = Group) |>
+  pivot_wider(names_from = Phenotype, values_from = p.value) |>
+  mutate(HC = p.adjust(HC, method = "fdr"),
+         DM = p.adjust(DM, method = "fdr")) |>
+  pivot_longer(cols = !Assay, names_to = "Phenotype", values_to = "p.adj") |>
+  mutate(p.signif = case_when(p.adj > 0.05 ~ "",
+                              p.adj < 0.0001 ~ "****",
+                              p.adj < 0.001 ~ "***",
+                              p.adj < 0.01 ~ "**",
+                              p.adj < 0.05 ~ "*"),
+         group1 = "Uninfected",
+         group2 = "Infected") |>
+  left_join(tmp2, by = c("Assay", "Phenotype"))
+
+
+selected_cytokines  <- c("IFNγ")
+
+# Lineplot.
+olink_data_meta_qc_final |> 
+  filter(Assay %in% selected_cytokines,
+         ParticipantID %in% tmp,
+         !SampleID %in% c("DM14-", "DM14+")) |>  # Ensure exclusion here as well
+  mutate(Condition = factor(Condition, levels = c("Uninfected", "Infected")),
+         Phenotype = factor(Phenotype, levels = c("HC", "DM"), labels = c("HC", "DM"))) |>  
+  ggpubr::ggpaired(x = "Condition",
+                   y = "Quantified_value",
+                   id = "ParticipantID",
+                   color = "Phenotype",
+                   facet.by = c("Assay", "Phenotype"),
+                   width = 0.4,
+                   line.color = "lightgrey",
+                   line.alpha = 0.05,
+                   line.size = 0.4) +
+  scale_color_manual(values = c(HC = "blue4", DM = "deeppink3")) +
+  stat_summary(fun = median, geom = "line", aes(group = 1), linewidth = 1, color = "black") +
+  
+  # Add p-value from stat_join
+  ggprism::add_pvalue(stat_join %>% filter(Assay %in% selected_cytokines) |> mutate(Phenotype = factor(Phenotype, levels = c("HC", "DM"), labels = c("HC", "DM"))),
+                      label = "p.signif",
+                      x = 1.5,
+                      remove.bracket = TRUE,
+                      label.size = 7) +
+  
+  scale_y_continuous(expand = expansion(mult = c(0.1, 0.3))) +
+  labs(y = "pg/mL") +
+  ggpubr::theme_classic2() +
+  theme(
+    axis.title.x = element_blank(),
+    axis.text = element_text(size = 10),       # Increase axis text size
+    axis.title.y = element_text(size = 13),    # Increase y-axis title size
+    strip.text = element_text(size = 13),      # Increase facet label text size
+    legend.text = element_text(size = 13),     # Increase legend text size
+    plot.title = element_text(size = 18),
+    legend.position = "none"   
+  )
+
+ggsave(filename = path(path1, "output/Olink_Lineplot_IFNy_excl_DM14.svg"), height = 3.5, width = 3.75, units = "in")
+
+```
+
+## Z-score heatmap
+
+```{r}
+desired_order <- c("HC_Uninfected", "DM_Uninfected", "HC_Infected", "DM_Infected")
+
+# Z-score of MEDIAN.
+z_scores <- olink_data_meta_qc_final |>
+  #filter(Condition == "Uninfected") |>
+  select(SampleID, Phenotype, Condition, Assay, Quantified_value) |>
+  pivot_wider(names_from = Assay, values_from = Quantified_value) |>
+  select(-SampleID) |>
+  group_by(Phenotype, Condition) |>
+  summarize(across(`CCL8`:`MMP1`, function(x) median(x, na.rm = T))) |>
+  # Create row names from both Phenotype and Condition
+  unite("Phenotype_Condition", Phenotype, Condition, sep = "_") |>
+  mutate(Phenotype_Condition = factor(Phenotype_Condition, levels = desired_order)) |>
+  arrange(Phenotype_Condition) |>
+  column_to_rownames("Phenotype_Condition") |>
+  as.matrix() |>
+  scale(center = TRUE, scale = TRUE) |>
+  t()
+
+heatmap <- pheatmap::pheatmap(z_scores,
+                              name = "z-score",
+                              cluster_cols = FALSE,
+                              fontsize_row = 8,
+                              main = "Z-score of median")
+
+ggsave(plot = heatmap, filename = path(path1, "output/Olink_Z-scores_Median.svg"), height = 7, width = 3.5, units = "in")
+
+# Z-score of MEAN.
+z_scores <- olink_data_meta_qc_final |>
+  #filter(Condition == "Uninfected") |>
+  select(SampleID, Phenotype, Condition, Assay, Quantified_value) |>
+  pivot_wider(names_from = Assay, values_from = Quantified_value) |>
+  select(-SampleID) |>
+  group_by(Phenotype, Condition) |>
+  summarize(across(`CCL8`:`MMP1`, function(x) mean(x, na.rm = T))) |>
+  # Create row names from both Phenotype and Condition
+  unite("Phenotype_Condition", Phenotype, Condition, sep = "_") |>
+  mutate(Phenotype_Condition = factor(Phenotype_Condition, levels = desired_order)) |>
+  arrange(Phenotype_Condition) |>
+  column_to_rownames("Phenotype_Condition") |>
+  as.matrix() |>
+  scale(center = TRUE, scale = TRUE) |>
+  t()
+
+heatmap <- pheatmap::pheatmap(z_scores,
+                              name = "z-score",
+                              cluster_cols = FALSE,
+                              fontsize_row = 10,
+                              fontsize_col = 10,
+                              main = "Z-score of mean")
+
+ggsave(plot = heatmap, filename = path(path1, "output/Olink_Z-scores_Mean.svg"), height = 7, width = 3.5, units = "in")
+
+
+rm(z_scores, desired_order)
+
+```
+
+## Table medians
+
+```{r}
+# Median
+tmp <- olink_data_meta_qc_final |>
+  select(SampleID, Phenotype, Condition, Assay, Quantified_value) |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(Median = median(Quantified_value, na.rm = T)) |>
+  pivot_wider(names_from = Assay, values_from = Median) |>
+  t() |>
+  as.data.frame() |>
+  rownames_to_column("Assay")
+tmp
+
+write_csv(tmp, file = path(path1, "output/All_medians_table.csv"), col_names = F)
+
+# Mean
+tmp <- olink_data_meta_qc_final |>
+  select(SampleID, Phenotype, Condition, Assay, Quantified_value) |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(Mean = mean(Quantified_value, na.rm = T)) |>
+  pivot_wider(names_from = Assay, values_from = Mean) |>
+  t() |>
+  as.data.frame() |>
+  rownames_to_column("Assay")
+tmp
+
+write_csv(tmp, file = path(path1, "output/All_means_table.csv"), col_names = F)
+
+```
+
+## Associations with metadata
+
+linear regression to test the association of the absolute values with scaled Age, Sex, BMI, and HbA1c. The bubbleplot then just uses the estimate for each predictor on the outcome protein as the size of the square and the color is based on the FDR corrected p-value of the association.
+
+```{r}
+# Prepare data.
+scaled_olink <- olink_data_meta_qc_final |>
+  select(SampleID, Phenotype, Condition, Assay, Quantified_value, Age, Sex, `BMI (kg/m2)`, `Glucose (mmol/L)`, `HbA1c closest to inclusion date (mmol/mol)`, `Neutrophils (%)`, `Monocytes (%)`, `Lymphocytes (%)`, `Eosinophils (%)`, `Basophils (%)`) |>
+  mutate(
+    # Convert columns to numeric if not already
+    Sex = as.numeric(case_when(Sex == "Male" ~ 1,
+                                Sex == "Female" ~ 0)),
+    BMI = as.numeric(`BMI (kg/m2)`),
+    Glucose = as.numeric(`Glucose (mmol/L)`),
+    HbA1c = as.numeric(`HbA1c closest to inclusion date (mmol/mol)`),
+    Age = as.numeric(Age),
+    Neutrophils = as.numeric(`Neutrophils (%)`),
+    Monocytes = as.numeric(`Monocytes (%)`),
+    Lymphocytes = as.numeric(`Lymphocytes (%)`),
+    Eosinophils = as.numeric(`Eosinophils (%)`),
+    Basophils = as.numeric(`Basophils (%)`)
+  ) |>
+  group_by(Phenotype, Condition, Assay) |>
+  mutate(
+    Quantified_value = scale(Quantified_value),
+    BMI = scale(BMI),
+    HbA1c = scale(HbA1c),
+    Age = scale(Age),
+    Sex = scale(Sex),
+    Glucose = scale(Glucose),
+    Neutrophils = scale(Neutrophils),
+    Monocytes = scale(Monocytes),
+    Lymphocytes = scale(Lymphocytes),
+    Eosinophils = scale(Eosinophils),
+    Basophils = scale(Basophils)
+  )
+
+# Perform linear regression.
+results_lm1 <- scaled_olink |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(out = list(lm(Quantified_value ~ Age) |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+results_lm2 <- scaled_olink |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(out = list(lm(Quantified_value ~ BMI) |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+results_lm3 <- scaled_olink |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(out = list(lm(Quantified_value ~ Sex) |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+results_lm4 <- scaled_olink |>
+  filter(Phenotype != "HC") |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(out = list(lm(Quantified_value ~ HbA1c) |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+results_lm5 <- scaled_olink |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(out = list(lm(Quantified_value ~ Glucose) |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+results_lm6 <- scaled_olink |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(out = list(lm(Quantified_value ~ Neutrophils) |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+results_lm7 <- scaled_olink |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(out = list(lm(Quantified_value ~ Lymphocytes) |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+results_lm8 <- scaled_olink |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(out = list(lm(Quantified_value ~ Monocytes) |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+results_lm9 <- scaled_olink |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(out = list(lm(Quantified_value ~ Eosinophils) |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+results_lm10 <- scaled_olink |>
+  group_by(Phenotype, Condition, Assay) |>
+  summarize(out = list(lm(Quantified_value ~ Basophils) |>
+                         broom::tidy())) |>
+  unnest(c(out))
+
+
+rm(scaled_olink)
+
+
+# Bind linear regression results.
+results_lm <- rbind(results_lm1, results_lm2, results_lm3, results_lm4, results_lm5, results_lm6, results_lm7, results_lm8, results_lm9, results_lm10) |>
+  filter(term != "(Intercept)") |>
+  select(-std.error, -statistic) |>
+  group_by(Phenotype, Condition, term) |>
+  mutate(abs_estimate = abs(estimate),
+         direction = estimate / abs_estimate,
+         p.adj = p.adjust(p.value, method = "fdr"),
+         log10_p_value_and_direction = -log10(p.adj) * direction,
+         FDR = cut(log10_p_value_and_direction,
+                   breaks =c(-35, -6, -4, -2.301, -2, -1.301, 1, 1.301, 2, 2.301, 4, 6, 35),
+                   labels =c("<0.000001 (neg)", "<0.0001 (neg)", "<0.005 (neg)", "<0.01 (neg)", "<0.05 (neg)", "0", "0",
+                             "<0.05 (pos)", "<0.01 (pos)", "<0.005 (pos)", "<0.0001 (pos)", "<0.000001 (pos)")))
+
+# Color palette for bubbpleplot.
+palette_heatmap <- c("<0.000001 (pos)"="#800026",
+                     "<0.0001 (pos)"="#BD0026",
+                     "<0.005 (pos)"="#E31A1C",
+                     "<0.01 (pos)"="#FC4E2A",
+                     "<0.05 (pos)"="#FD8D3C",
+                     "non-signif (pos)"="khaki1",
+                     #"non-signif"="white",
+                     "non-signif (neg)"="lightcyan",
+                     "<0.05 (neg)"="#6BAED6",
+                     "<0.01 (neg)"="#4292C6",
+                     "<0.005 (neg)"="#2171B5",
+                     "<0.0001 (neg)"="#08519C",
+                     "<0.000001 (neg)"="#08306B")
+
+rm(results_lm1, results_lm2, results_lm3, results_lm4, results_lm5, results_lm6, results_lm7, results_lm8, results_lm9, results_lm10)
+```
+
+```{r}
+# Uninfected condition.
+results_lm |>
+  filter(Condition == "Uninfected") |>
+  mutate(Assay = factor(Assay, levels = rev(unique(results_lm$Assay)))) |>
+  ggplot(aes(x = term,
+             y = Assay,
+             size = abs_estimate,
+             color = FDR)) +
+  geom_point(shape = 15) +
+  scale_size_continuous(range = c(1, 7.5), breaks = c(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)) +
+  scale_color_manual(values = palette_heatmap, na.value = "grey90") +
+  labs(size = "Effect size\n(absolute)") +
+  facet_grid(~ Phenotype, scale = "free") +
+  theme(axis.text.x = element_text(angle = 60, vjust = 1, hjust = 0, size = 15), # changing metadata text size
+        axis.text.y = element_text(size = 15),  # changing y axis text size (proteins)
+        legend.title = element_text(size = 15),
+        legend.text = element_text(size = 15),
+        legend.key.size = unit(0.3, "line"),
+        axis.title.x = element_blank(),
+        axis.title.y = element_blank(),
+        panel.background = element_rect(fill = "gainsboro"),
+        panel.grid = element_blank(),
+        strip.text.y = element_text(size = 10), # changing facet grid text size
+        strip.text.x = element_text(size = 18), # changing phenotype text size
+        strip.placement = "outside") + # for placing the strip outside of the axis names
+  scale_x_discrete(position = "top")
+
+ggsave(filename = path(path1, "output/Olink_BubblePlot_Uninfected.svg"), height = 15, width = 8, units = "in")
+
+```
+
+```{r}
+# Infected condition.
+results_lm |>
+  filter(Condition == "Infected") |>
+  mutate(Assay = factor(Assay, levels = rev(unique(results_lm$Assay)))) |>
+  ggplot(aes(x = term,
+             y = Assay,
+             size = abs_estimate,
+             color = FDR)) +
+  geom_point(shape = 15) +
+  scale_size_continuous(range = c(1, 7.5), breaks = c(0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0)) +
+  scale_color_manual(values = palette_heatmap, na.value = "grey90") +
+  labs(size = "Effect size\n(absolute)") +
+  facet_grid(~ Phenotype, scale = "free") +
+  theme(axis.text.x = element_text(angle = 60, vjust = 1, hjust = 0, size = 15), # changing metadata text size
+        axis.text.y = element_text(size = 15),  # changing y axis text size (proteins)
+        legend.title = element_text(size = 15),
+        legend.text = element_text(size = 15),
+        legend.key.size = unit(0.3, "line"),
+        axis.title.x = element_blank(),
+        axis.title.y = element_blank(),
+        panel.background = element_rect(fill = "gainsboro"),
+        panel.grid = element_blank(),
+        strip.text.y = element_text(size = 10), # changing facet grid text size
+        strip.text.x = element_text(size = 18), # changing phenotype text size
+        strip.placement = "outside") + # for placing the strip outside of the axis names
+  scale_x_discrete(position = "top")
+
+ggsave(filename = path(path1, "output/Olink_BubblePlot_Infected.svg"), height = 15, width = 8, units = "in")
+
+```
+
+### Linear regression
+
+```{r}
+# Basic linear regression plot. 
+
+# IL-18 vs Neutrophils (in infected HC).
+df <- olink_data_meta_qc_final |>
+  filter(Phenotype == "HC",
+         Condition == "Infected",
+         Assay == "IL-18") |>
+  select(SampleID, Assay, Condition, Quantified_value, `Neutrophils (%)`) |>
+  mutate(Neutrophils = as.numeric(`Neutrophils (%)`))
+
+# Fit the linear regression model: IL-18 (Quantified_value) ~ Neutrophils
+fit <- lm(Quantified_value ~ Neutrophils, data = df)
+
+# Extract the adjusted R-squared value from the model summary
+adjusted_r_squared <- summary(fit)$adj.r.squared
+
+# Plot the data
+plot(df$Neutrophils, df$Quantified_value, 
+     main = "IL-18 vs Neutrophils\nInfected healthy macrophages",
+     xlab = "Neutrophils (%)", 
+     ylab = "IL-18 (pg/mL)",
+     col = "blue", pch = 16)
+
+# Add the regression line
+abline(fit, col = "darkred", lwd = 2) 
+
+# Add the Adjusted R-squared value to the plot
+text(x = max(df$Neutrophils) * 0.85, y = min(df$Quantified_value), # 0.85 to position more to the left
+     labels = paste("Adjusted R² = ", round(adjusted_r_squared, 3)), 
+     pos = 4, col = "black", cex = 0.8)
+
+ggsave(filename = path(path1, "output/Olink_LR_IL-18_Neutrophils.svg"), height = 3, width = 4, units = "in")
+
+```
+
+
+```{r}
+# IFNy vs hba1c 
+
+# Filter the data for Infected DM and select relevant columns
+df <- olink_data_meta_qc_final |>
+  filter(Phenotype == "DM",
+         Condition == "Infected",
+         Assay == "IFNγ") |>
+  select(SampleID, Assay, Condition, Quantified_value, `HbA1c closest to inclusion date (mmol/mol)`) |>
+  mutate(HbA1c = as.numeric(`HbA1c closest to inclusion date (mmol/mol)`))
+
+# Fit the linear regression model
+fit <- lm(Quantified_value ~ HbA1c, data = df)
+
+# Extract the adjusted R-squared value from the model summary
+adjusted_r_squared <- summary(fit)$adj.r.squared
+
+# Generate the ggplot
+ggplot(df, aes(x = HbA1c, y = Quantified_value)) +
+  geom_point(col = "blue", size = 3) +  # Scatter plot
+  geom_smooth(method = "lm", se = FALSE, color = "darkred", size = 1) +  # Regression line
+  annotate("text", 
+           x = max(df$HbA1c) * 0.99, 
+           y = max(df$Quantified_value), 
+           label = paste("Adjusted R² = ", round(adjusted_r_squared, 3)), 
+           color = "black", size = 3.5, hjust = 1, vjust = 1) +  # Adjusted R² text in the upper right corner
+  labs(title = "IFNγ vs HbA1c\nInfected DM macrophages", 
+       x = "HbA1c (mmol/mol)", 
+       y = "IFNγ (pg/mL)") +
+  theme_bw()
+
+# Save the plot
+ggsave(filename = "output/Olink_IFNy_vs_HbA1c_Infected_DM.svg", plot = p, height = 4, width = 5, units = "in")
+
+```
+
+DM, infected: cytokines vs. HbA1c
+-> no more than 10% of variance (TGFa) explained by HbA1c.
+
+```{r}
+# Infected DM. 
+df <- olink_data_meta_qc_final |> 
+  filter(Phenotype == "DM", Condition == "Infected") |> 
+mutate(HbA1c = as.numeric(`HbA1c closest to inclusion date (mmol/mol)`))
+
+# Fit linear models for each cytokine and add the adjusted R-squared.
+fit_models <- df |> 
+  group_by(Assay) |> 
+  do(model = lm(Quantified_value ~ HbA1c, data = .))  |> 
+  mutate(adj_r_squared = summary(model)$adj.r.squared) |> 
+  ungroup()
+
+# Find the highest adjusted R-squared value.
+max_r_squared <- max(fit_models$adj_r_squared, na.rm = TRUE)
+
+# Flag the Assay with the highest adjusted R-squared.
+fit_models <- fit_models |> 
+  mutate(is_max_r_squared = ifelse(adj_r_squared == max_r_squared, TRUE, FALSE))
+
+# Merge the adjusted R-squared values and the flag back into the original dataframe
+df <- df |> 
+  left_join(fit_models |> select(Assay, adj_r_squared, is_max_r_squared), by = "Assay")
+
+# Plot with conditional coloring for the Assay with the highest R-squared
+ggplot(df, aes(x = HbA1c, y = Quantified_value)) +
+  geom_point(color = "blue", size = 2, alpha = 0.7) + 
+  geom_smooth(method = "lm", aes(color = is_max_r_squared), se = FALSE, size = 0.7) + 
+  facet_wrap(~ Assay, scales = "free") + 
+  theme_bw() +
+  labs(title = "Cytokines vs HbA1c \nInfected Diabetic Macrophages",
+       x = "HbA1c (mmol/mol)", 
+       y = "Cytokine (pg/mL)") +
+  theme(strip.text = element_text(size = 8)) + 
+  geom_text(aes(label = paste0("Adj R² = ", round(adj_r_squared, 3)), 
+                color = is_max_r_squared), 
+            x = Inf, y = -Inf, hjust = 1.1, vjust = -0.5, size = 3) + 
+  scale_color_manual(values = c("black", "red"))
+
+ggsave(filename = path(path1, "output/Olink_LR_HbA1c_DM.svg"), height = 8, width = 12, units = "in")
+
+```
+
+DM, infected: cytokines vs. DM duration
+-> no more than 10.8% of variance (CCL8) explained by DM duration. 
+
+```{r}
+# Infected DM. 
+df <- olink_data_meta_qc_final |> 
+  filter(Phenotype == "DM", Condition == "Infected") |> 
+  mutate(DM_duration = as.numeric(DM_duration))
+
+# Fit linear models for each cytokine and add the adjusted R-squared.
+fit_models <- df |> 
+  group_by(Assay) |> 
+  do(model = lm(Quantified_value ~ DM_duration, data = .))  |> 
+  mutate(adj_r_squared = summary(model)$adj.r.squared) |> 
+  ungroup()
+
+# Find the highest adjusted R-squared value
+max_r_squared <- max(fit_models$adj_r_squared, na.rm = TRUE)
+
+# Flag the Assay with the highest adjusted R-squared
+fit_models <- fit_models |> 
+  mutate(is_max_r_squared = ifelse(adj_r_squared == max_r_squared, TRUE, FALSE))
+
+# Merge the adjusted R-squared values and the flag back into the original dataframe
+df <- df |> 
+  left_join(fit_models |> select(Assay, adj_r_squared, is_max_r_squared), by = "Assay")
+
+# Plot with conditional coloring for the Assay with the highest R-squared
+ggplot(df, aes(x = DM_duration, y = Quantified_value)) +
+  geom_point(color = "blue", size = 2, alpha = 0.7) + 
+  geom_smooth(method = "lm", aes(color = is_max_r_squared), se = FALSE, size = 0.7) + 
+  facet_wrap(~ Assay, scales = "free") + 
+  theme_bw() +
+  labs(title = "Cytokines vs Diabetes Duration \nInfected Diabetic Macrophages",
+       x = "Diabetes Duration (years)", 
+       y = "Cytokine (pg/mL)") +
+  theme(strip.text = element_text(size = 8)) + 
+  geom_text(aes(label = paste0("Adj R² = ", round(adj_r_squared, 3)), 
+                color = is_max_r_squared), 
+            x = Inf, y = -Inf, hjust = 1.1, vjust = -0.5, size = 3) + 
+  scale_color_manual(values = c("black", "red"))
+
+ggsave(filename = path(path1, "output/Olink_LR_Duration_DM.svg"), height = 8, width = 12, units = "in")
+
+```
+
+DM, infected: cytokines vs. Age
+-> no more than 6% of variance (LTa) explained by Age. 
+
+```{r}
+# Infected DM. 
+df <- olink_data_meta_qc_final |> 
+  filter(Phenotype == "DM", Condition == "Infected") |> 
+  mutate(Age = as.numeric(Age))
+
+# Fit linear models for each cytokine and add the adjusted R-squared.
+fit_models <- df |> 
+  group_by(Assay) |> 
+  do(model = lm(Quantified_value ~ Age, data = .))  |> 
+  mutate(adj_r_squared = summary(model)$adj.r.squared) |> 
+  ungroup()
+
+# Find the highest adjusted R-squared value
+max_r_squared <- max(fit_models$adj_r_squared, na.rm = TRUE)
+
+# Flag the Assay with the highest adjusted R-squared
+fit_models <- fit_models |> 
+  mutate(is_max_r_squared = ifelse(adj_r_squared == max_r_squared, TRUE, FALSE))
+
+# Merge the adjusted R-squared values and the flag back into the original dataframe
+df <- df |> 
+  left_join(fit_models |> select(Assay, adj_r_squared, is_max_r_squared), by = "Assay")
+
+# Plot with conditional coloring for the Assay with the highest R-squared
+ggplot(df, aes(x = Age, y = Quantified_value)) +
+  geom_point(color = "blue", size = 2, alpha = 0.7) + 
+  geom_smooth(method = "lm", aes(color = is_max_r_squared), se = FALSE, size = 0.7) + 
+  facet_wrap(~ Assay, scales = "free") + 
+  theme_bw() +
+  labs(title = "Cytokines vs Diabetes Duration \nInfected Diabetic Macrophages",
+       x = "Age (years)", 
+       y = "Cytokine (pg/mL)") +
+  theme(strip.text = element_text(size = 8)) + 
+  geom_text(aes(label = paste0("Adj R² = ", round(adj_r_squared, 3)), 
+                color = is_max_r_squared), 
+            x = Inf, y = -Inf, hjust = 1.1, vjust = -0.5, size = 3) + 
+  scale_color_manual(values = c("black", "red"))
+
+ggsave(filename = path(path1, "output/Olink_LR_Age_DM.svg"), height = 8, width = 12, units = "in")
+
+```
+
+DM: HbA1c vs IFNy
+
+```{r}
+# Basic linear regression plot.
+
+# IFNγ vs HbA1c (in DM phenotype).
+df <- olink_data_meta_qc_final |>
+  filter(Phenotype == "DM",
+         Assay == "IFNG") |>  # Filter for IFNγ
+  select(SampleID, Assay, Quantified_value, HbA1c) |>
+  mutate(HbA1c = as.numeric(HbA1c))
+
+# Fit the linear regression model: HbA1c ~ IFNγ (Quantified_value)
+fit <- lm(HbA1c ~ Quantified_value, data = df)
+
+# Extract the adjusted R-squared value from the model summary
+adjusted_r_squared <- summary(fit)$adj.r.squared
+
+# Plot the data
+plot(df$Quantified_value, df$HbA1c, 
+     main = "HbA1c vs IFNγ\nDM phenotype",
+     xlab = "IFNγ Levels (Quantified_value)", 
+     ylab = "HbA1c",
+     col = "blue", pch = 16)
+
+# Add the regression line
+abline(fit, col = "darkred", lwd = 2)
+
+# Add the Adjusted R-squared value to the plot
+text(x = max(df$Quantified_value) * 0.85, y = min(df$HbA1c) + 1,  # Adjust position for the text
+     labels = paste("Adjusted R² = ", round(adjusted_r_squared, 3)), 
+     pos = 4, col = "black", cex = 0.8)
+
+# Save the plot
+ggsave(filename = "output/Olink_LR_IFNG_HbA1c_DM.svg", height = 3, width = 4, units = "in")
+
+```
+
+
+# Cell counts
+
+## Boxplot
+
+```{r}
+# Relevel the Phenotype factor to ensure "HC" is plotted first
+unique_patients_Olink <- unique_patients_Olink %>%
+  mutate(Phenotype = factor(Phenotype, levels = c("HC", "DM")))
+```
+
+```{r}
+# Neutrophils.
+
+## Perform Wilcoxon test. 
+wilcox_test <- wilcox.test(`Neutrophils (Sysmex x10^3/ul)` ~ Phenotype, data = unique_patients_Olink)
+
+# Extract p-value.
+p_value <- wilcox_test$p.value
+p_value_text <- paste0("p = ", format(p_value, digits = 3, scientific = FALSE))
+
+# Create boxplot. 
+ggplot(unique_patients_Olink, aes(x = Phenotype, y = `Neutrophils (Sysmex x10^3/ul)`)) + 
+  geom_boxplot(fill = "gray85", coef = Inf) +  # Set the fill color for the boxplot to light grey, you can also choose to fill here based on Phenotype.
+  geom_jitter(aes(color = Phenotype), width = 0.2, size = 2.8, alpha = 0.7) + 
+  labs(title = "Neutrophils",
+       x = "",
+       y = "Neutrophil counts in whole blood (million/mL)") +
+  theme_minimal() +
+  
+  # Set custom colors for the points based on Phenotype, instead of scale_color_manual you can use scale_fill_manual to color the boxplot itself instead of data points. 
+  scale_color_manual(values = c("DM" = "deeppink3", "HC" = "blue")) +
+  
+  # Add p-value.
+  annotate("text", x = 1.5, y = max(unique_patients_Olink$`Neutrophils (Sysmex x10^3/ul)`, na.rm = TRUE) * 1.05, 
+           label = p_value_text, size = 5, hjust = 0.5) +
+  #theme(plot.title = element_text(hjust = 0.5)) +
+  theme_cowplot()
+
+ggsave(filename = path(path1, "output/Boxplot_Neutrophils.svg"), height = 4, width = 4, units = "in")
+
+```
+
+```{r}
+# Monocytes.
+
+## Perform Wilcoxon test. 
+wilcox_test <- wilcox.test(`Monocytes (Sysmex x10^3/ul)` ~ Phenotype, data = unique_patients_Olink)
+
+# Extract p-value.
+p_value <- wilcox_test$p.value
+p_value_text <- paste0("p = ", format(p_value, digits = 3, scientific = FALSE))
+
+# Create boxplot. 
+ggplot(unique_patients_Olink, aes(x = Phenotype, y = `Monocytes (Sysmex x10^3/ul)`)) + 
+  geom_boxplot(fill = "gray85", coef = Inf) +  # Set the fill color for the boxplot to light grey, you can also choose to fill here based on Phenotype.
+  geom_jitter(aes(color = Phenotype), width = 0.2, size = 2.8, alpha = 0.7) + 
+  labs(title = "Monocytes",
+       x = "",
+       y = "Monocyte counts in whole blood (million/mL)") +
+  theme_minimal() +
+  
+  # Set custom colors for the points based on Phenotype, instead of scale_color_manual you can use scale_fill_manual to color the boxplot itself instead of data points. 
+  scale_color_manual(values = c("DM" = "deeppink3", "HC" = "blue")) +
+  
+  # Add p-value.
+  annotate("text", x = 1.5, y = max(unique_patients_Olink$`Monocytes (Sysmex x10^3/ul)`, na.rm = TRUE) * 1.05, 
+           label = p_value_text, size = 5, hjust = 0.5)+
+  theme_cowplot()
+
+# Save the plot
+ggsave(filename = path(path1, "output/Boxplot_Monocytes.svg"), height = 4, width = 4, units = "in")
+
+```
+
+```{r}
+# Lymphocytes.
+
+## Perform Wilcoxon test. 
+wilcox_test <- wilcox.test(`Lymphocytes (Sysmex x10^3/ul)` ~ Phenotype, data = unique_patients_Olink)
+
+# Extract p-value.
+p_value <- wilcox_test$p.value
+p_value_text <- paste0("p = ", format(p_value, digits = 3, scientific = FALSE))
+
+# Create boxplot. 
+ggplot(unique_patients_Olink, aes(x = Phenotype, y = `Lymphocytes (Sysmex x10^3/ul)`)) + 
+  geom_boxplot(fill = "gray85", coef = Inf) +  # Set the fill color for the boxplot to light grey, you can also choose to fill here based on Phenotype.
+  geom_jitter(aes(color = Phenotype), width = 0.2, size = 2.8, alpha = 0.7) + 
+  labs(title = "Lymphocytes",
+       x = "",
+       y = "Lymphocyte counts in whole blood (million/mL)") +
+  theme_minimal() +
+  
+  # Set custom colors for the points based on Phenotype, instead of scale_color_manual you can use scale_fill_manual to color the boxplot itself instead of data points. 
+  scale_color_manual(values = c("DM" = "deeppink3", "HC" = "blue")) +
+  
+  # Add p-value.
+  annotate("text", x = 1.5, y = max(unique_patients_Olink$`Lymphocytes (Sysmex x10^3/ul)`, na.rm = TRUE) * 1.05, 
+           label = p_value_text, size = 5, hjust = 0.5)+
+  theme_cowplot()
+
+# Save the plot
+ggsave(filename = path(path1, "output/Boxplot_Lymphocytes.svg"), height = 4, width = 4, units = "in")
+
+```
+
+```{r}
+# Eosinophils. 
+
+## Perform Wilcoxon test. 
+wilcox_test <- wilcox.test(`Eosinophils (Sysmex x10^3/ul)` ~ Phenotype, data = unique_patients_Olink)
+
+# Extract p-value.
+p_value <- wilcox_test$p.value
+p_value_text <- paste0("p = ", format(p_value, digits = 3, scientific = FALSE))
+
+# Create boxplot. 
+ggplot(unique_patients_Olink, aes(x = Phenotype, y = `Eosinophils (Sysmex x10^3/ul)`)) + 
+  geom_boxplot(fill = "gray85", coef = Inf) +  # Set the fill color for the boxplot to light grey, you can also choose to fill here based on Phenotype.
+  geom_jitter(aes(color = Phenotype), width = 0.2, size = 2.8, alpha = 0.7) + 
+  labs(title = "Eosinophils",
+       x = "",
+       y = "Eosinophil counts in whole blood (million/mL)") +
+  theme_minimal() +
+  
+  # Set custom colors for the points based on Phenotype, instead of scale_color_manual you can use scale_fill_manual to color the boxplot itself instead of data points. 
+  scale_color_manual(values = c("DM" = "deeppink3", "HC" = "blue")) +
+  
+  # Add p-value.
+  annotate("text", x = 1.5, y = max(unique_patients_Olink$`Eosinophils (Sysmex x10^3/ul)`, na.rm = TRUE) * 1.05, 
+           label = p_value_text, size = 5, hjust = 0.5) +
+  theme_cowplot()
+
+
+# Save the plot
+ggsave(filename = path(path1, "output/Boxplot_Eosinophils.svg"), height = 4, width = 4, units = "in")
+
+```
+
+```{r}
+# Basophils. 
+
+## Perform Wilcoxon test. 
+wilcox_test <- wilcox.test(`Basophils (Sysmex x10^3/ul)` ~ Phenotype, data = unique_patients_Olink)
+
+# Extract p-value.
+p_value <- wilcox_test$p.value
+p_value_text <- paste0("p = ", format(p_value, digits = 3, scientific = FALSE))
+
+# Create boxplot. 
+ggplot(unique_patients_Olink, aes(x = Phenotype, y = `Basophils (Sysmex x10^3/ul)`)) + 
+  geom_boxplot(fill = "gray85", coef = Inf) +  # Set the fill color for the boxplot to light grey, you can also choose to fill here based on Phenotype.
+  geom_jitter(aes(color = Phenotype), width = 0.2, size = 2.8, alpha = 0.7) + 
+  labs(title = "Basophils",
+       x = "",
+       y = "Basophil counts in whole blood (million/mL)") +
+  theme_minimal() +
+  
+  # Set custom colors for the points based on Phenotype, instead of scale_color_manual you can use scale_fill_manual to color the boxplot itself instead of data points. 
+  scale_color_manual(values = c("DM" = "deeppink3", "HC" = "blue")) +
+  
+  # Add p-value.
+  annotate("text", x = 1.5, y = max(unique_patients_Olink$`Basophils (Sysmex x10^3/ul)`, na.rm = TRUE) * 1.05, 
+           label = p_value_text, size = 5, hjust = 0.5) 
+
+ggsave(filename = path(path1, "output/Boxplot_Basophils.svg"), height = 4, width = 4, units = "in")
+
+```
+
+# LDH
+
+Lactate dehydrogenase was measured in supernatant of macrophages after 4 hours of RPMI or Mtb treatment to examine how many cells survive the infection. N = 9 per condition. 
+
+```{r}
+# Reading in LDH data. . 
+LDH_data <- read_excel(path(path1, "data/DuSe_LDH_results_JB.xlsx"), col_types = "text")
+
+# Count the number of samples stratified by Phenotype, Condition, and Timepoint. 
+sample_counts <- LDH_data |>
+  group_by(Phenotype, Condition, Timepoint) |>
+  summarize(Number_of_Samples = n(), .groups = 'drop')
+
+print(sample_counts)
+
+# Factorize to control the order in the plot. 
+LDH_data <- LDH_data |>
+  mutate(`Cytotoxicity_(%)` = as.numeric(`Cytotoxicity_(%)`)) |> 
+  mutate(Phenotype = factor(Phenotype, levels = c("HC", "DM")),
+         Timepoint = factor(Timepoint, levels = c("4h", "48h")),
+         Condition = factor(Condition, levels = c("Uninfected", "Infected")))
+
+# Boxplot. 
+ggplot(LDH_data, aes(x = interaction(Phenotype, Timepoint), y = `Cytotoxicity_(%)`, color = Phenotype)) +
+  geom_boxplot() +
+  geom_point(position = position_jitter(width = 0.2), alpha = 0.7) + # Add jitter to points for better visualization
+  scale_y_continuous(limits = c(0, NA), expand = expansion(mult = c(0, 0.1))) +
+  labs(y = "Cytotoxicity (%)", x = "Phenotype and Timepoint") +
+  scale_color_manual(values = c("DM" = "deeppink3", "HC" = "blue4")) +
+  facet_wrap(~ Condition) +  # Facet by Condition (Uninfected, Infected)
+  theme_bw() +
+  theme(axis.title.x = element_blank(),
+        legend.title = element_blank()) +
+  theme_cowplot()
+
+```
+
+```{r}
+# Over time plot.
+
+# Ensure 'Cytotoxicity_(%)' is numeric
+LDH_data <- LDH_data |>
+  mutate(`Cytotoxicity_(%)` = as.numeric(`Cytotoxicity_(%)`))
+
+# Calculate the mean and standard deviation for each combination of Phenotype, Timepoint, and Condition
+df_stats <- LDH_data |>
+  group_by(Phenotype, Timepoint, Condition) |>
+  summarize(mean_cytotoxicity = mean(`Cytotoxicity_(%)`, na.rm = TRUE),
+            sd_cytotoxicity = sd(`Cytotoxicity_(%)`, na.rm = TRUE)) |>
+  ungroup()
+
+# Define custom colors for DM and HC
+custom_colors <- c("DM" = "deeppink3", "HC" = "blue4")
+
+# Create the plot with mean and standard deviation
+ggplot(df_stats, aes(x = Timepoint, y = mean_cytotoxicity, color = Phenotype, group = Phenotype)) +
+  geom_point(size = 3, alpha = 0.9) +  # Plot mean points
+  geom_line(size = 0.6, aes(linetype = Phenotype)) +   # Connect the means for each Phenotype
+  geom_errorbar(aes(ymin = mean_cytotoxicity - sd_cytotoxicity, ymax = mean_cytotoxicity + sd_cytotoxicity), 
+                width = 0.2, size = 0.6) +  # Add error bars representing the standard deviation
+  labs(title = "Cytotoxicity of macrophages",
+       x = "Timepoint post Mtb-infection",
+       y = "Mean Cytotoxicity (%)") +
+  theme_minimal() +
+  scale_color_manual(values = custom_colors) +  # Color scheme for DM and HC
+  facet_wrap(~ Condition) +  # Facet by Condition (Uninfected, Infected)
+  theme(legend.title = element_blank(),
+        legend.text = element_text(size = 10),
+        plot.title = element_text(hjust = 0.5, size = 14, face = "bold")) +
+  theme_cowplot()
+
+ggsave(filename = path(path1, "output/Lineplot_LDH.svg"), height = 4, width = 4, units = "in")
+
+```
+
+# CFUs
+
+```{r}
+# Reading in CFU data (sheet 2). 
+CFUs <- read_excel(path(path1, "data/CFUs_clean.xlsx"), sheet = 2, col_types = "text")
+
+CFUs <- CFUs |> 
+  mutate(Timepoint = case_when(
+    Timepoint == "4" ~ "4h",
+    Timepoint == "48" ~ "48h",
+    TRUE ~ Timepoint  # Keep other values unchanged
+  )) |> 
+  # Filter out rows where Average_CFU is 0
+  filter(Average_CFU != "0")
+
+```
+
+```{r}
+# Intracellular Mtb. 
+
+# Filter the data for intracellular Mtb (MtbLocation == "Intra"). 
+tmp <- CFUs |> 
+  filter(Mtb == "Intra") |>
+  mutate(Timepoint = factor(Timepoint, levels = c("4h", "48h")),
+         `Log10(CFU)` = as.numeric(`Log10_CFU`),  # Convert Log10(CFU) to numeric
+         Phenotype = factor(Phenotype, levels = c("HC", "DM")))  # Ensure Phenotype is treated as a factor
+
+# Calculate the mean and standard deviation for each Timepoint and MOI combination
+df_stats <- tmp |>
+  group_by(Timepoint, Phenotype) |>
+  summarize(mean_log10_CFU = mean(`Log10(CFU)`, na.rm = TRUE),
+            sd_log10_CFU = sd(`Log10(CFU)`, na.rm = TRUE)) %>%
+  ungroup()
+
+custom_colors <- c("HC" = "blue4", "DM" = "deeppink3")
+
+
+# Create the barplot with mean, standard deviation, and individual data points
+ggplot(df_stats, aes(x = Timepoint, y = mean_log10_CFU, fill = Phenotype)) +
+  # Barplot with dodge for Phenotype separation
+  geom_bar(stat = "identity", position = "dodge", alpha = 0.8, color = "black") +
+  # Error bars
+  geom_errorbar(aes(ymin = mean_log10_CFU - sd_log10_CFU, ymax = mean_log10_CFU + sd_log10_CFU), 
+                position = position_dodge(0.9), width = 0.25, size = 0.4, color = "black") +
+  geom_jitter(data = tmp, aes(x = Timepoint, y = `Log10(CFU)`, color = Phenotype),
+              position = position_jitterdodge(dodge.width = 0.9, jitter.width = 0.15),
+              color = "gray50", size = 1.8, alpha = 0.6) +
+  scale_y_continuous(expand = c(0, 0), limits = c(0, 8)) + # let y axis start at 0 
+  labs(title = "Intracellular Mtb",
+       x = "Time of infection",
+       y = "Mean Log10(CFU)") +
+  theme_minimal() +
+  scale_fill_manual(values = custom_colors) +
+  scale_color_manual(values = custom_colors) +  # Use the same colors for dots
+  theme(legend.title = element_text(size = 12),
+        legend.text = element_text(size = 10),
+        plot.title = element_text(hjust = 0.5, size = 14, face = "bold")) +
+  theme_classic()
+
+ggsave(filename = path(path1, "output/DuSe_CFU_Intra.svg"), height = 3, width = 3.5, units = "in")
+
+```
+
+```{r}
+# Extracellular Mtb. 
+
+# Filter the data for intracellular Mtb (MtbLocation == "Extra"). 
+tmp <- CFUs |> 
+  filter(Mtb == "Extra") |>
+  mutate(Timepoint = factor(Timepoint, levels = c("4h", "48h")),
+         `Log10(CFU)` = as.numeric(`Log10_CFU`),  # Convert Log10(CFU) to numeric
+         Phenotype = factor(Phenotype, levels = c("HC", "DM")))  # Ensure Phenotype is treated as a factor
+
+# Calculate the mean and standard deviation for each Timepoint and MOI combination
+df_stats <- tmp |>
+  group_by(Timepoint, Phenotype) |>
+  summarize(mean_log10_CFU = mean(`Log10(CFU)`, na.rm = TRUE),
+            sd_log10_CFU = sd(`Log10(CFU)`, na.rm = TRUE)) %>%
+  ungroup()
+
+custom_colors <- c("HC" = "blue", "DM" = "deeppink3")
+
+# Create the plot with mean and standard deviation
+ggplot(df_stats, aes(x = Timepoint, y = mean_log10_CFU, color = Phenotype, group = Phenotype)) +
+  geom_point(size = 3, alpha = 0.9) +  # Plot mean points.
+  geom_line(size = 0.4, color = "gray40") +   # Connect the means for each MOI. 
+  geom_errorbar(aes(ymin = mean_log10_CFU - sd_log10_CFU, ymax = mean_log10_CFU + sd_log10_CFU), 
+                width = 0.15, size = 0.4) +  # Add error bars representing the standard deviation. 
+  labs(title = "Extracellular Mtb",
+       x = "Time of infection",
+       y = "Mean Log10(CFU)") +
+  theme_minimal() +
+  scale_color_manual(values = custom_colors) +
+  theme(legend.title = element_text(size = 12),
+        legend.text = element_text(size = 10),
+        plot.title = element_text(hjust = 0.5, size = 14, face = "bold")) +
+  theme_classic()
+
+
+ggsave(filename = path(path1, "output/DuSe_CFU_Extra.svg"), height = 3, width = 4, units = "in")
+
+```
+
+```{r}
+# CFU per cell for intracellular Mtb.
+
+# Filter the data for intracellular Mtb (MtbLocation == "Intra"). 
+tmp <- CFUs |> 
+  filter(Mtb == "Intra") |>
+  mutate(Timepoint = factor(Timepoint, levels = c("4h", "48h")),
+         MOI = as.numeric(MOI),  # Convert MOI to numeric
+         Phenotype = factor(Phenotype, levels = c("HC", "DM")))  # Ensure Phenotype is treated as a factor
+
+# Calculate the mean and standard deviation for each Timepoint and MOI combination
+df_stats <- tmp |>
+  group_by(Timepoint, Phenotype) |>
+  summarize(mean_MOI = mean(MOI, na.rm = TRUE),
+            sd_MOI = sd(MOI, na.rm = TRUE)) %>%
+  ungroup()
+
+custom_colors <- c("HC" = "blue", "DM" = "deeppink3")
+
+# Create the plot with mean and standard deviation
+ggplot(df_stats, aes(x = Timepoint, y = mean_MOI, color = Phenotype, group = Phenotype)) +
+  geom_point(size = 3, alpha = 0.9) +  # Plot mean points.
+  geom_line(size = 0.4, color = "gray40") +   # Connect the means for each MOI. 
+  geom_errorbar(aes(ymin = mean_MOI - sd_MOI, ymax = mean_MOI + sd_MOI), 
+                width = 0.15, size = 0.4) +  # Add error bars representing the standard deviation. 
+  labs(title = "Intracellular Mtb per cell",
+       x = "Time of infection",
+       y = "Mean MOI") +
+  theme_minimal() +
+  scale_color_manual(values = custom_colors) +
+  theme(legend.title = element_text(size = 12),
+        legend.text = element_text(size = 10),
+        plot.title = element_text(hjust = 0.5, size = 14, face = "bold")) +
+  theme_classic()
+
+
+ggsave(filename = path(path1, "output/DuSe_CFU_Extra.svg"), height = 3, width = 4, units = "in")
+
+```
+
+# CRP
+
+```{r}
+# # Reading in CRP data (sheet 2). 
+# CRP_data <- read_excel(path(path1, "data/DuSe_CRP_ELISA_results_analysis.xlsx"), sheet = 2, col_types = "text")
+# 
+# # Create a new column called 'phenotype'. 
+# CRP_data <- CRP_data %>%
+#   mutate(phenotype = ifelse(startsWith(Donor, "DM"), "DM", 
+#                             ifelse(startsWith(Donor, "HC"), "HC", NA)))
+# 
+# # Convert the CRP column to numeric. 
+# CRP_data$CRP <- as.numeric(CRP_data$CRP)
+# 
+# # Perform Wilcoxon test. 
+# wilcox_test <- wilcox.test(CRP ~ phenotype, data = CRP_data)
+# 
+# # Extract p-value. 
+# p_value <- wilcox_test$p.value
+# p_value_text <- paste0("p = ", format(p_value, digits = 3, scientific = FALSE))
+# 
+# # Create boxplot. 
+# ggplot(CRP_data, aes(x = phenotype, y = CRP)) + 
+#   geom_boxplot(fill = "gray85", coef = Inf) +  # Set boxplot fill to light grey
+#   geom_jitter(aes(color = phenotype), width = 0.2, size = 2.8, alpha = 0.7) + 
+#   labs(title = "C-reactive protein",
+#        x = "",
+#        y = "CRP (mg/L)") +
+#   theme_minimal() +
+#   
+#   # Set custom colors for points based on phenotype. 
+#   scale_color_manual(values = c("DM" = "deeppink3", "HC" = "blue")) +
+#   annotate("text", x = 1.5, y = max(as.numeric(CRP_data$CRP), na.rm = TRUE) * 1.05, 
+#            label = p_value_text, size = 5, hjust = 0.5) +
+#   theme_cowplot()
+# 
+# ggsave(filename = path(path1, "output/Boxplot_CRP.svg"), height = 3, width = 4, units = "in")
+# 
+# # Calculate mean and standard deviation for each phenotype group. 
+# stats <- CRP_data %>%
+#   group_by(phenotype) %>%
+#   summarise(
+#     mean_CRP = mean(CRP, na.rm = TRUE),
+#     sd_CRP = sd(CRP, na.rm = TRUE)
+#   )
+# 
+# print(stats)
+
+```
+
+# Pilot experiment
+
+The intra- and extracellular CFUs were measured in a pilot experiment (DuSeOE5), in which 80.000 macrophages per well in a 96-well plate of three donors from a buffy coat (Donor A-C) and one donor from fresh blood (Donor H) were infected with three different MOIs (1, 2.5, and 5) for various times of infection (4h, 24h, 48h, and 72h) to determine how many CFUs are taken up by the cells and how many cells die due to the infection. 
+
+## CFUs
+
+```{r}
+# Reading in CFU data (sheet 2). 
+CFUs_pilot <- read_excel(path(path1, "data/DuSeOE5 Results CFUs.xlsx"), sheet = 2, col_types = "text")
+```
+
+```{r}
+# Intracellular Mtb. 
+
+# Filter the data for intracellular Mtb (MtbLocation == "intra"). 
+tmp <- CFUs_pilot |> 
+  filter(MtbLocation == "intra") |>
+  mutate(Timepoint = factor(Timepoint, levels = c("4h", "24h", "48h", "72h")),
+         `Log10(CFU)` = as.numeric(`Log10(CFU)`),  # Convert Log10(CFU) to numeric
+         MOI = as.factor(MOI))  # Ensure MOI is treated as a factor
+
+# Calculate the mean and standard deviation for each Timepoint and MOI combination
+df_stats <- tmp |>
+  group_by(Timepoint, MOI) |>
+  summarize(mean_log10_CFU = mean(`Log10(CFU)`, na.rm = TRUE),
+            sd_log10_CFU = sd(`Log10(CFU)`, na.rm = TRUE)) %>%
+  ungroup()
+
+custom_colors <- c("1" = "green3", "2.5" = "orange", "5" = "blue")
+
+# Create the plot with mean and standard deviation
+ggplot(df_stats, aes(x = Timepoint, y = mean_log10_CFU, color = MOI, group = MOI)) +
+  geom_point(size = 3, alpha = 0.9) +  # Plot mean points.
+  geom_line(size = 0.4, color = "gray40") +   # Connect the means for each MOI. 
+  geom_errorbar(aes(ymin = mean_log10_CFU - sd_log10_CFU, ymax = mean_log10_CFU + sd_log10_CFU), 
+                width = 0.15, size = 0.4) +  # Add error bars representing the standard deviation. 
+  labs(title = "Intracellular Mtb",
+       x = "Timepoint",
+       y = "Mean Log10(CFU)") +
+  theme_minimal() +
+  scale_color_manual(values = custom_colors) +
+  theme(legend.title = element_text(size = 12),
+        legend.text = element_text(size = 10),
+        plot.title = element_text(hjust = 0.5, size = 14, face = "bold")) +
+  theme_cowplot()
+
+
+ggsave(filename = path(path1, "output/DuSeOE5_CFU_Intra.svg"), height = 4, width = 5, units = "in")
+
+```
+
+```{r}
+# Extracellular Mtb. 
+
+# Filter the data for extracellular Mtb (MtbLocation == "extra"). 
+tmp <- CFUs_pilot |> 
+  filter(MtbLocation == "extra") |>
+  mutate(Timepoint = factor(Timepoint, levels = c("4h", "24h", "48h", "72h")),
+         `Log10(CFU)` = as.numeric(`Log10(CFU)`),  # Convert Log10(CFU) to numeric
+         MOI = as.factor(MOI))  # Ensure MOI is treated as a factor
+
+# Calculate the mean and standard deviation for each Timepoint and MOI combination
+df_stats <- tmp |>
+  group_by(Timepoint, MOI) |>
+  summarize(mean_log10_CFU = mean(`Log10(CFU)`, na.rm = TRUE),
+            sd_log10_CFU = sd(`Log10(CFU)`, na.rm = TRUE)) %>%
+  ungroup()
+
+custom_colors <- c("1" = "green3", "2.5" = "orange", "5" = "blue")
+
+# Create the plot with mean and standard deviation
+ggplot(df_stats, aes(x = Timepoint, y = mean_log10_CFU, color = MOI, group = MOI)) +
+  geom_point(size = 3, alpha = 0.9) +  # Plot mean points.
+  geom_line(size = 0.4, color = "gray40") +   # Connect the means for each MOI. 
+  geom_errorbar(aes(ymin = mean_log10_CFU - sd_log10_CFU, ymax = mean_log10_CFU + sd_log10_CFU), 
+                width = 0.15, size = 0.4) +  # Add error bars representing the standard deviation. 
+  labs(title = "Extracellular Mtb",
+       x = "Timepoint",
+       y = "Mean Log10(CFU)") +
+  theme_minimal() +
+  scale_color_manual(values = custom_colors) +
+  theme(legend.title = element_text(size = 12),
+        legend.text = element_text(size = 10),
+        plot.title = element_text(hjust = 0.5, size = 14, face = "bold")) +
+  theme_cowplot()
+
+ggsave(filename = path(path1, "output/DuSeOE5_CFU_Extra.svg"), height = 4, width = 5, units = "in")
+
+rm(mean_log10_CFU, sd_log10_CFU, df_stats)
+```
+
+```{r}
+# CFU per cell for intracellular Mtb. 
+
+# Filter the data for intracellular Mtb (MtbLocation == "intra"). 
+tmp <- CFUs_pilot |> 
+  filter(MtbLocation == "intra") |>
+  mutate(Timepoint = factor(Timepoint, levels = c("4h", "24h", "48h", "72h")),
+         `CFU/cell` = as.numeric(`CFU/cell`),  # Convert CFU/cell to numeric
+         MOI = as.factor(MOI))  # Ensure MOI is treated as a factor
+
+# Calculate the mean and standard deviation for each Timepoint and MOI combination
+df_stats <- tmp |>
+  group_by(Timepoint, MOI) |>
+  summarize(mean_CFUcell = mean(`CFU/cell`, na.rm = TRUE),
+            sd_CFUcell = sd(`CFU/cell`, na.rm = TRUE)) %>%
+  ungroup()
+
+custom_colors <- c("1" = "green3", "2.5" = "orange", "5" = "blue")
+
+# Create the plot with mean and standard deviation
+ggplot(df_stats, aes(x = Timepoint, y = mean_CFUcell, color = MOI, group = MOI)) +
+  geom_point(size = 3, alpha = 0.9) +  # Plot mean points.
+  geom_line(size = 0.4, color = "gray40") +   # Connect the means for each MOI. 
+  geom_errorbar(aes(ymin = mean_CFUcell - sd_CFUcell, ymax = mean_CFUcell + sd_CFUcell), 
+                width = 0.15, size = 0.4) +  # Add error bars representing the standard deviation. 
+  labs(title = "Intracellular Mtb",
+       x = "Timepoint",
+       y = "Mean CFU/cell") +
+  theme_minimal() +
+  scale_color_manual(values = custom_colors) +
+  theme(legend.title = element_text(size = 12),
+        legend.text = element_text(size = 10),
+        plot.title = element_text(hjust = 0.5, size = 14, face = "bold")) +
+  theme_cowplot()
+
+
+ggsave(filename = path(path1, "output/DuSeOE5_CFU_Intra_cell.svg"), height = 4, width = 5, units = "in")
+
+```
+
+```{r}
+# CFU per cell for extracellular Mtb. 
+
+# Filter the data for intracellular Mtb (MtbLocation == "intra"). 
+tmp <- CFUs_pilot |> 
+  filter(MtbLocation == "extra") |>
+  mutate(Timepoint = factor(Timepoint, levels = c("4h", "24h", "48h", "72h")),
+         `CFU/cell` = as.numeric(`CFU/cell`),  # Convert CFU/cell to numeric
+         MOI = as.factor(MOI))  # Ensure MOI is treated as a factor
+
+# Calculate the mean and standard deviation for each Timepoint and MOI combination
+df_stats <- tmp |>
+  group_by(Timepoint, MOI) |>
+  summarize(mean_CFUcell = mean(`CFU/cell`, na.rm = TRUE),
+            sd_CFUcell = sd(`CFU/cell`, na.rm = TRUE)) %>%
+  ungroup()
+
+custom_colors <- c("1" = "green3", "2.5" = "orange", "5" = "blue")
+
+# Create the plot with mean and standard deviation
+ggplot(df_stats, aes(x = Timepoint, y = mean_CFUcell, color = MOI, group = MOI)) +
+  geom_point(size = 3, alpha = 0.9) +  # Plot mean points.
+  geom_line(size = 0.4, color = "gray40") +   # Connect the means for each MOI. 
+  geom_errorbar(aes(ymin = mean_CFUcell - sd_CFUcell, ymax = mean_CFUcell + sd_CFUcell), 
+                width = 0.15, size = 0.4) +  # Add error bars representing the standard deviation. 
+  labs(title = "Extracellular Mtb",
+       x = "Timepoint",
+       y = "Mean CFU/cell") +
+  theme_minimal() +
+  scale_color_manual(values = custom_colors) +
+  theme(legend.title = element_text(size = 12),
+        legend.text = element_text(size = 10),
+        plot.title = element_text(hjust = 0.5, size = 14, face = "bold")) +
+  theme_cowplot()
+
+
+ggsave(filename = path(path1, "output/DuSeOE5_CFU_Intra_cell.svg"), height = 4, width = 5, units = "in")
+
+rm(mean_CFUcell, sd_CFUcell, df_stats)
+```
+
+## LDH
+
+```{r}
+# Reading in LDH data (sheet 2). 
+LDH_pilot <- read_excel(path(path1, "data/DuSeOE5_LDH_results_summary.xlsx"), sheet = 2, col_types = "text")
+
+# Filter the data for infected samples. 
+tmp <- LDH_pilot |> 
+  filter(Condition == "Infected") |>
+  mutate(Timepoint = factor(Timepoint, levels = c("4h", "24h", "48h", "72h")),
+         `Cytotoxicity_(%)` = as.numeric(`Cytotoxicity_(%)`),
+         MOI = as.factor(MOI))
+
+# Calculate the mean and standard deviation for each Timepoint and MOI combination. 
+df_stats <- tmp |>
+  group_by(Timepoint, MOI) |>
+  summarize(mean_LDH = mean(`Cytotoxicity_(%)`, na.rm = TRUE),
+            sd_LDH = sd(`Cytotoxicity_(%)`, na.rm = TRUE)) %>%
+  ungroup()
+
+custom_colors <- c("1" = "green3", "2.5" = "orange", "5" = "blue")
+
+# Create plot. 
+ggplot(df_stats, aes(x = Timepoint, y = mean_LDH, color = MOI, group = MOI)) +
+  geom_point(size = 3, alpha = 0.9) +  # Plot mean points.
+  geom_line(size = 0.4, color = "gray40") +   # Connect the means for each MOI. 
+  geom_errorbar(aes(ymin = mean_LDH - sd_LDH, ymax = mean_LDH + sd_LDH), 
+                width = 0.15, size = 0.4) +  
+  labs(title = "Cytotoxicity of Mtb-infected macrophages",
+       x = "Timepoint",
+       y = "Mean Cytotoxicity (%)") +
+  theme_minimal() +
+  scale_color_manual(values = custom_colors) +
+  theme(legend.title = element_text(size = 12),
+        legend.text = element_text(size = 10),
+        plot.title = element_text(hjust = 0.5, size = 14, face = "bold")) +
+  theme_cowplot()
+
+ggsave(filename = path(path1, "output/DuSeOE5_LDH.svg"), height = 4, width = 5, units = "in")
+
+rm(mean_LDH, sd_LDH, df_stats)
+```
