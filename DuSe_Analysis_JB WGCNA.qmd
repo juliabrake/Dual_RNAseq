@@ -1,0 +1,4562 @@
+---
+title: "Dual RNA-sequencing analysis (DuSe)"
+author: "Julia Brake & Nick Sumpter"
+date: "`r Sys.Date()`"
+format: 
+  html:
+    toc: true
+    code-fold: true
+    embed-resources: true
+    fig-pos: 't'
+editor: source
+---
+
+# Background
+
+This project involves the differential gene expression analysis of the human and Mycobacterium tuberculosis (Mtb) transcriptomes from the Dual RNA-sequencing (DuSe) project by Julia Brake. In this study, human monocyte-derived macrophages from people with type 1 diabetes mellitus (DM) and from healthy sex- and age- matched controls (HC) were infected with Mycobacterium tuberculosis strain H37Rv. RNA from uninfected and infected macrophages from both participant groups (healthy and diabetes), was sequenced. Additionally, Mtb from infected macrophages and Mtb cultured alone was sequenced.
+
+# Data preparation
+
+For the human transcriptome analysis, reads were trimmed using X, aligned using STAR, then count matrices were produced using X. This was performed for three separate sequencing runs. This analysis was performed on the DRE. 
+
+For the Mtb transcriptome analysis, reads were trimmed using X, aligned using STAR, then count matrices were produced using X. This was performed for three separate sequencing runs. This analysis was performed on the DRE.
+
+```{r setup, include=FALSE}
+# Loading packages.
+library(ggbreak)
+library(writexl)
+library(ggrepel)
+library(ggpubr)
+library(msigdbr)
+library(GSVA)
+library(AnnotationHub)
+library(ensembldb)
+library(DOSE)
+library(pathview)
+library(clusterProfiler)
+library(enrichplot)
+library(org.Hs.eg.db)
+library(KEGGREST)
+library(table1)
+library(DESeq2)
+library(readxl)
+library(pheatmap)
+library(scales)
+library(tidyverse)
+library(rstatix)
+library(forcats)
+library(enrichplot)
+library(impute)
+library(WGCNA)
+library(gridExtra)
+library(flashClust)
+library(reshape2)
+library(Matrix)
+library(corrplot) 
+library(igraph)
+library(tidygraph)
+library(ggraph)
+library(org.Hs.eg.db)
+library(GO.db)
+library(Hmisc)
+library(dplyr)
+
+# Setting path variable to location of this analysis.
+path1 <- "/Users/julia/Library/CloudStorage/OneDrive-Radboudumc/Data_analyses/DuSe_1/"
+
+# Setting working directory to path variable.
+setwd(path1)
+
+```
+
+## Human data
+
+```{r}
+# Reading in count table for each run and combining them, then converting all counts to numeric variables.
+CountTableHuman1 <- read_excel("data/CountTable_Human_R1.xlsx")
+CountTableHuman2 <- read_excel("data/CountTable_Human_R2.xlsx")
+CountTableHuman3 <- read_excel("data/CountTable_Human_R3.xlsx")
+
+CountTableHuman <- CountTableHuman1 |> 
+  left_join(CountTableHuman2) |> 
+  left_join(CountTableHuman3) |> 
+  mutate(across(-1, as.numeric))
+
+# Setting genes as rownames.
+CountTableHuman <- CountTableHuman |> 
+  column_to_rownames("Genes")
+
+# Cleaning up environment.
+rm(CountTableHuman1, CountTableHuman2, CountTableHuman3)
+
+# Reading in sample metadata.
+MetadataHuman <- read_excel("data/DuSe_all_SampleNamesTable_human.xlsx")
+
+# Converting several columns to factors, then labeling rownames with sample IDs.
+MetadataHuman <- MetadataHuman |> 
+  mutate(SampleID = SampleHuman |> str_remove("_.*") |> factor(),
+         Condition = factor(Condition),
+         Phenotype = factor(Phenotype, levels = c("HC", "DM")),
+         Experiment = factor(Experiment),
+         NovaSeqRun = factor(NovaSeqRun),
+         Sex = factor(Sex),
+         Infection = factor(Infection, levels = c("Uninfected", "Infected"))) |> 
+  column_to_rownames("SampleHuman")
+
+# Ordering the samples in metadata in the same order as in count table.
+MetadataHuman <- MetadataHuman[match(colnames(CountTableHuman), rownames(MetadataHuman)), ]
+
+# Adding special ID for interaction model.
+metadata_dm <- MetadataHuman |> 
+  filter(Phenotype == "DM") |> 
+  select(SampleID) |> 
+  unique() |> 
+  mutate(ID_special = row_number())
+
+metadata_control <- MetadataHuman |> 
+  filter(Phenotype == "HC") |> 
+  select(SampleID) |> 
+  unique() |> 
+  mutate(ID_special = row_number())
+
+special_ids <- rbind(metadata_dm, metadata_control) |> 
+  mutate(ID_special = factor(ID_special))
+
+MetadataHuman <- MetadataHuman |> 
+  rownames_to_column("SampleHuman") |> 
+  left_join(special_ids, by = "SampleID") |> 
+  column_to_rownames("SampleHuman")
+
+# Cleaning up environment.
+rm(metadata_control, metadata_dm, special_ids)
+```
+
+### Annotation files
+
+```{r}
+# Preparing the gene annotations - note that this differs a lot between Ensembl versions and genome builds. However Ensembl IDs will only ever map to one gene, so these don't differ between versions. Note that version 99 was used for the read alignment. We might realign the human transcriptome using the latest Ensembl annotation file and using Salmon instead of STAR.
+
+# Creating annotation hub object. This saves into a local cache directory.
+ah <- AnnotationHub()
+
+# Listing all Ensembl databases related to Humans.
+human_ens <- query(ah, c("Homo sapiens", "EnsDb"))
+
+# Extracting annotations from a specific Ensembl build by matching the AH number from above.
+human_ens <- human_ens[["AH116860"]]
+
+# Extracting all gene IDs, gene names, entrez IDs, and gene types, while also ensuring that the resulting list are present in the count table.
+gene_annotation_human <- genes(human_ens, return.type = "data.frame") |> 
+  select(gene_id, gene_name, entrezid, gene_biotype) |> 
+  filter(gene_id %in% rownames(CountTableHuman))
+
+# Ensembl IDs can map to multiple Entrez IDs and so this keeps just the first mapped Entrez ID in the list.
+gene_annotation_human$entrezid <- map(gene_annotation_human$entrezid, 1) |> 
+  unlist()
+
+# Cleaning up.
+rm(ah, human_ens)
+```
+
+## Mtb data
+
+```{r}
+# Reading in count table for each run and cleaning up.
+CountTableMtb1 <- read_csv("data/Mtb_DM_HC_readCount_R1.csv")
+CountTableMtb2 <- read_csv("data/Mtb_DM_HC_readCount_R2.csv")
+CountTableMtb3 <- read_csv("data/Mtb_DM_HC_readCount_R3.csv")
+
+CountTableMtb <- CountTableMtb1 |> 
+  left_join(CountTableMtb2) |> 
+  left_join(CountTableMtb3) |> 
+  mutate(across(-1, as.numeric)) |> 
+  rename("Gene" = ...1)
+
+# Cleaning up column names.
+colnames(CountTableMtb) <- str_remove_all(colnames(CountTableMtb), "_S.*_R1_001|_MyBaits") |> str_replace("Mtb_", "Mtb")
+
+# Setting genes as rownames.
+CountTableMtb <- CountTableMtb |> 
+  column_to_rownames("Gene")
+
+# Cleaning up environment.
+rm(CountTableMtb1, CountTableMtb2, CountTableMtb3)
+
+# Reading in metadata.
+MetadataMtb <- read_excel("data/DuSe_all_SamplesNamesTable_Mtb.xlsx")
+
+# Converting several columns to factors, then labeling rownames with sample IDs.
+MetadataMtb <- MetadataMtb |> 
+  mutate(SampleMtb = SampleMtb |> str_replace("Mtb_", "Mtb"),
+         SampleID = factor(SampleMtb),
+         Condition = factor(Condition, levels = c("Mtb_only", "Intracellular_HC", "Intracellular_DM")),
+         Experiment = factor(Experiment),
+         NovaSeqRun = factor(NovaSeqRun)) |> 
+  column_to_rownames("SampleMtb")
+
+# Ordering the samples in metadata in the same order as in count table.
+MetadataMtb <- MetadataMtb[match(colnames(CountTableMtb), rownames(MetadataMtb)), ]
+```
+
+### Annotation files
+
+```{r}
+# Modifying to use enricher function from clusterProfiler, using EGGNOG annotation file made by Hanna Fricke.
+
+# Loading in EGGNOG annotated file that Hanna made. Using https://github.com/BarquistLab/Micromix/blob/main/modifying_micromix.md#step-2. Based on GFF3 gene annotation file and FASTA file for Mtb H37Rv (GCF_000195955.2) from https://www.ncbi.nlm.nih.gov/datasets/genome/GCF_000195955.2/.
+annotations <- read_delim("data/MtbRefSeq_eggnog.tsv", comment = "##", delim = "\t") |> 
+  select(locus_tag = `#query`, gene_name = Preferred_name, Description, GO = GOs, KEGG = KEGG_Pathway) |> 
+  mutate(gene_name = case_when(gene_name == "-" ~ NA_character_,
+                               TRUE ~ gene_name),
+         GO = case_when(GO == "-" ~ NA_character_,
+                        TRUE ~ GO),
+         KEGG = case_when(KEGG == "-" ~ NA_character_,
+                          TRUE ~ KEGG))
+
+# Loading map of locus tags to gene IDs (made by Hanna).
+gene_ids <- read_csv("data/geneID_locus_mapping.csv", col_names = F) |> 
+  select(gene_id = X1, locus_tag = X2)
+
+# Adding gene IDs to annotations file.
+annotations <- annotations |> 
+  left_join(gene_ids, by = "locus_tag") |> 
+  select(locus_tag, gene_id, gene_name:KEGG)
+
+# Adding CAMM set annotations. This contains each CAMM category and a list of locus tags for genes in that pathway.
+camm_sets <- read_csv("data/CAMMcats.csv") |> 
+  mutate(genes = genes |> str_replace_all(";", ",") |> str_remove_all(" "),
+         genes = str_split(genes, ",")) |> 
+  unnest(genes) |> 
+  unique() |> 
+  rename(locus_tag = genes) |> 
+  group_by(locus_tag) |> 
+  dplyr::summarize(gene_set = paste(gene_set, collapse = ","))
+
+# Adding CAMM categories to annotation file.
+annotations <- annotations |> 
+  left_join(camm_sets, by = "locus_tag") |> 
+  rename(CAMM = gene_set)
+
+# Preparing annotations for each type.
+KEGG_annot <- annotations |>
+  select(locus_tag, KEGG) |> 
+  mutate(KEGG = str_split(KEGG, ",")) |> 
+  unnest(KEGG) |> 
+  unique() |> 
+  filter(!is.na(KEGG),
+         str_detect(KEGG, "map")) |> 
+  select(term = KEGG, gene = locus_tag) |> 
+  as.data.frame()
+
+tmp <- KEGG_annot |> 
+  group_by(term) |> 
+  dplyr::summarize(N = n())
+
+GO_annot <- annotations |>
+  select(locus_tag, GO) |> 
+  mutate(GO = str_split(GO, ",")) |> 
+  unnest(GO) |> 
+  unique() |> 
+  filter(!is.na(GO)) |> 
+  select(term = GO, gene = locus_tag) |> 
+  as.data.frame()
+
+CAMM_annot <- annotations |>
+  select(locus_tag, CAMM) |> 
+  mutate(CAMM = str_split(CAMM, ",")) |> 
+  unnest(CAMM) |> 
+  unique() |> 
+  filter(!is.na(CAMM)) |> 
+  select(term = CAMM, gene = locus_tag) |> 
+  as.data.frame()
+
+# Getting descriptions of each pathway.
+CAMM_desc <- CAMM_annot |> 
+  select(CAMM = term) |> 
+  unique()
+
+KEGG_desc <- KEGG_annot |> 
+  select(KEGG = term) |> 
+  unique()
+
+# (takes about 3 minutes). 
+KEGG_desc2 <- sapply(KEGG_desc$KEGG, function(x) {
+  tryCatch({KEGGREST::keggGet(x)[[1]]$NAME},
+    error = function(e) {
+      # Print the error message
+      cat("Error occurred while fetching data for", x, ": ", conditionMessage(e), "\n")
+      
+      # Return a custom message or value to indicate the error
+      return("Error: Unable to fetch data")
+    }
+  )
+})
+
+KEGG_desc <- KEGG_desc |> 
+  mutate(Description = KEGG_desc2)
+
+rm(KEGG_desc2)
+
+GO_desc <- GO_annot |> 
+  select(GO = term) |> 
+  unique()
+
+# Finding name (Term) and ontology for each GO ID in the annotation file.
+GO <- as.list(GO.db::GOTERM)
+
+tmp <- c()
+tmp2 <- c()
+for(i in GO_desc$GO){
+  if(i %in% names(GO)){
+    tmp <- c(tmp, GO[[i]]@Term)
+    tmp2 <- c(tmp2, GO[[i]]@Ontology)
+  } else{
+    tmp <- c(tmp, "missing")
+    tmp2 <- c(tmp2, "missing")
+  }
+}
+
+GO_desc <- GO_desc |> 
+  mutate(Description = tmp,
+         Ontology = tmp2)
+
+rm(tmp, GO)
+```
+
+# Metadata table
+
+```{r}
+# Making human metadata table.
+tmp <- MetadataHuman |> 
+  filter(Infection == "Uninfected") |> 
+  rename(HbA1c = `HbA1c_(mmol/mol)`,
+         BMI = `BMI_(kg/m2)`,
+         Glucose = `Plasma_glucose_(mM)`) |> 
+  mutate(HbA1c = HbA1c |> str_replace("NA", NA_character_) |> as.numeric())
+
+table1(~ Age + 
+         Sex +
+         BMI +
+         HbA1c +
+         DM_duration +
+         Glucose +
+         Glycaemic_burden + 
+         CRP_mg_L +
+                  Heart_attack +
+                  Macrovasculair_disease +
+                  Retinopathy +
+                  Nefropathy +
+                  Neuropathy +
+                  Injections +
+                  Insulin_type +
+                  Additional_medication_1 +
+                  Additional_medication_2 +
+                  Smoking +
+                  `Neutrophils_(%)` +
+                  `Lymphocytes_(%)` +
+                  `Monocytes_(%)` +
+                  `Eosinophils_(%)` +
+                  `Basophils_(%)`
+         
+       | Phenotype, 
+       data = tmp)
+
+rm(tmp)
+```
+
+# Reads
+
+```{r}
+# Uniquely mapped read counts (Human).
+
+# Set the order of the Condition levels.
+MetadataHuman <- MetadataHuman |>
+  mutate(Condition = factor(Condition, levels = c("Uninfected_HC", "Uninfected_DM", "Infected_HC", "Infected_DM")))  
+
+# Define a vector of colors for each condition.
+condition_colors <- c("Infected_DM" = "gray70", 
+                      "Infected_HC" = "darkorange", 
+                      "Uninfected_DM" = "deeppink3",
+                      "Uninfected_HC" = "blue4") 
+
+MetadataHuman |> 
+  rownames_to_column("SampleHuman") |> 
+  ggplot(aes(x = SampleHuman, y = UniqueReads, fill = Condition)) +
+  geom_bar(stat = "identity", color = "white", position = position_dodge(width = 0.9)) +  # Position bars side by side
+  geom_hline(yintercept = c(10e6, 20e6), color = c("black", "black"), linetype = "dashed") +  # Add horizontal lines
+  labs(title = "Human macrophages",
+       x = "Samples",
+       y = "Uniquely mapped reads") +
+  scale_y_continuous(labels = comma_format(), expand = expansion(mult = c(0, 0.05))) +
+  scale_fill_manual(values = condition_colors,
+    labels = c("Uninfected_HC" = "Uninfected HC", 
+               "Uninfected_DM" = "Uninfected DM", 
+               "Infected_HC" = "Infected HC", 
+               "Infected_DM" = "Infected DM")) +
+  theme_bw() +  
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, vjust = 0.5, size = 8),    # Increase x-axis text size
+    axis.text.y = element_text(size = 8),                                        # Increase y-axis text size
+    axis.title.x = element_text(size = 14),                                       # Increase x-axis label size
+    axis.title.y = element_text(size = 14),                                       # Increase y-axis label size
+    plot.title = element_text(size = 16, hjust = 0.5),                            # Increase title size and center it
+    panel.grid.major.x = element_blank()
+  )
+
+ggsave(filename = "output/DuSe_Human_Reads.svg", height = 4, width = 7, units = "in")
+
+
+
+# Uniquely mapped read counts (Mtb all sequenced samples).
+MetadataMtb |> 
+  rownames_to_column("SampleMtb") |> 
+  ggplot(aes(x = SampleMtb, y = UniqueReads, fill = Condition)) +
+  geom_bar(stat = "identity", color = "white") +
+  geom_hline(yintercept = c(1e6, 2e6), color = c("black", "black"), linetype = "dashed") +  # Add horizontal lines
+  labs(title = "Mycobacterium tuberculosis",
+       x = "Samples",
+       y = "Uniquely mapped reads") +
+  scale_y_continuous(labels = comma_format(), expand = expansion(mult = c(0, 0.05))) +
+  theme_bw() +  
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 0.5, vjust = 0.5, size = 8),   # Increase x-axis text size
+    axis.text.y = element_text(size = 12),                                       # Increase y-axis text size
+    axis.title.x = element_text(size = 14),                                      # Increase x-axis label size
+    axis.title.y = element_text(size = 14),                                      # Increase y-axis label size
+    plot.title = element_text(size = 16, hjust = 0.5),                           # Increase title size and center it
+    panel.grid.major.x = element_blank()
+  )
+```
+
+# Excluding Mtb replicates
+
+Mtb 1_1, Mtb3_1, and Mtb9_1 were excluded, because they were only technical replicates of the same Mtb sample. Furthermore, Mtb6 was excluded, because it is a clear outlier in the PCA and since it should be a biological replicate of the same H37Rv strain, there should be no such strong variation between Mtb samples.
+
+```{r}
+CountTableMtb <- CountTableMtb |> 
+  select(-Mtb1_1, -Mtb3_1, -Mtb9_1, -Mtb6)
+
+MetadataMtb <- MetadataMtb |> 
+  filter(!rownames(MetadataMtb) %in% c("Mtb1_1", "Mtb3_1", "Mtb9_1", "Mtb6"))
+```
+
+```{r}
+# Uniquely mapped read counts (Mtb only unique samples used for sequencing analysis).
+
+# Define custom colors for the Condition variable
+condition_colors <- c("Mtb_only" = "green4",  
+                      "Intracellular_HC" = "blue4", 
+                      "Intracellular_DM" = "deeppink3")       
+
+# First, set the factor levels in the desired order
+MetadataMtb$Condition <- factor(MetadataMtb$Condition, 
+                                 levels = c("Mtb_only", "Intracellular_HC", "Intracellular_DM"))
+
+
+# Uniquely mapped read counts (Mtb only unique samples used for sequencing analysis)
+MetadataMtb |> 
+  rownames_to_column("SampleMtb") |> 
+  ggplot(aes(x = SampleMtb, 
+             y = UniqueReads, fill = Condition)) +  # Keep filling by Condition
+  geom_bar(stat = "identity", color = "white") +
+  geom_hline(yintercept = c(1e6, 2e6), color = c("black", "black"), linetype = "dashed") +  # Add horizontal lines
+  labs(title = "Mycobacterium tuberculosis",
+       x = "Samples",
+       y = "Uniquely mapped reads") +
+  scale_y_continuous(labels = scales::comma_format(), expand = expansion(mult = c(0, 0.05))) +
+  scale_fill_manual(values = condition_colors,
+    labels = c("Mtb_only" = "Mtb only", 
+               "Intracellular_HC" = "Intracellular HC", 
+               "Intracellular_DM" = "Intracellular DM")) +
+  theme_bw() +  
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 0.5, vjust = 0.5, size = 8),   # Increase x-axis text size
+    axis.text.y = element_text(size = 8),                                       # Increase y-axis text size
+    axis.title.x = element_text(size = 14),                                      # Increase x-axis label size
+    axis.title.y = element_text(size = 14),                                      # Increase y-axis label size
+    plot.title = element_text(size = 16, hjust = 0.5),                           # Increase title size and center it
+    panel.grid.major.x = element_blank()
+  )
+
+ggsave(filename = "output/DuSe_Mtb_Reads.svg", height = 4, width = 6, units = "in")
+
+```
+
+
+#.
+# > Human
+
+Analysing the gene expression of human macrophages from people with T1DM and healthy individuals. 
+
+## DESeq 
+
+Appears to be major effect of infection status, then experiment (experiment 3 outlier), then sex.
+
+```{r}
+# Create master DESeqDataSet (human). Note the design is irrelevant in this step, it just needs one to generate the object.
+dds_master_human <- DESeqDataSetFromMatrix(countData = CountTableHuman, 
+                                           colData = MetadataHuman, 
+                                           design = ~ Condition + Experiment + NovaSeqRun)
+```
+
+### PCA
+
+```{r}
+# Visualizing the entire dataset using PCA.
+
+# Performing normalization for visualization of results.
+vsd <- vst(dds_master_human, blind = FALSE)
+
+# Perform PCA and prepare data for plotting
+pcaData <- plotPCA(vsd, intgroup = c("Phenotype", "Infection"), returnData = TRUE)
+
+# Convert row names to a column named 'Sample'
+pcaData$Sample <- rownames(pcaData)
+
+# Calculate the percentage of variance explained by each principal component
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+
+# Create PCA plot
+ggplot(pcaData, aes(x = PC1, y = PC2)) +
+  geom_point(aes(color = Phenotype, shape = Infection), size = 3, alpha = 0.8) +
+  stat_ellipse(aes(color = Phenotype, linetype = Infection)) +
+  labs(x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_manual(values = c(HC = "blue4", DM = "deeppink3")) +  # Ensure correct color mapping
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5)) +
+  geom_text(data = subset(pcaData, Sample == "DM16_1"),  # Filter for DM16_1
+            aes(label = Sample),  # Use Sample column for labels
+            vjust = -1,  # Adjust vertical position
+            color = "gray10",  # Set label color
+            size = 4)  # Adjust text size
+
+
+ggsave(filename = "output/DuSe_PCA_all_samples.svg", height = 3, width = 4, units = "in")
+
+# PC2 shows Experiment 3 is a clear outlier.
+pcaData <- plotPCA(vsd, intgroup = c("Infection", "Experiment"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC1, y = PC2, shape = Infection)) +
+  geom_point(aes(color = Experiment), size = 3) +
+  labs(x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c(HC = "blue4", DM = "deeppink3")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+ggsave(filename = "output/DuSe_PCA_experiment.svg", height = 4, width = 5, units = "in")
+
+# No clear effect of NovaSeqRun.
+pcaData <- plotPCA(vsd, intgroup = c("Infection", "NovaSeqRun"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC1, y = PC2, shape = Infection)) +
+  geom_point(aes(color = NovaSeqRun), size = 3) +
+  labs(x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c(HC = "blue4", DM = "deeppink3")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+ggsave(filename = "output/DuSe_PCA_NovaRun.svg", height = 4, width = 5, units = "in")
+
+# Effect of sex. Some capture by PC2.
+pcaData <- plotPCA(vsd, intgroup = c("Infection", "Sex"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC1, y = PC2, shape = Infection)) +
+  geom_point(aes(color = Sex), size = 3, alpha = 0.8) +
+  labs(x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c("gray40", "deepskyblue")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+# Effect of sex with PC2 vs PC3. PC3 captures sex pretty cleanly.
+pcaData <- plotPCA(vsd, intgroup = c("Infection", "Sex"), returnData = TRUE, pcsToUse = c(2, 3))
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC2, y = PC3, shape = Infection)) +
+  geom_point(aes(color = Sex), size = 3, alpha = 0.8) +
+  labs(x = paste0("PC2: ", percentVar[1], "% variance"), 
+       y = paste0("PC3: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c(f = "gray40", m = "deepskyblue")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+ggsave(filename = "output/DuSe_PCA_Sex.svg", height = 4, width = 5, units = "in")
+
+# --> until PC7 tested - no difference in phenotype seen 
+
+```
+
+# Excluding DM16_1
+
+DM16_1 clustered together with infected samples even though it shpuld be uninfected and was therefore excluded in this analysis. 
+
+```{r}
+CountTableHuman <- CountTableHuman |> 
+  select(-"DM16_1")
+
+MetadataHuman <- MetadataHuman |> 
+  filter(!rownames(MetadataHuman) %in% c("DM16_1"))
+
+```
+
+## DESeq (no DM16_1)
+
+Appears to be major effect of infection status, then experiment (experiment 3 outlier), then sex.
+
+```{r}
+# Create master DESeqDataSet (human). Note the design is irrelevant in this step, it just needs one to generate the object.
+dds_master_human <- DESeqDataSetFromMatrix(countData = CountTableHuman, 
+                                           colData = MetadataHuman, 
+                                           design = ~ Condition + Experiment + NovaSeqRun)
+```
+
+### PCA
+
+```{r}
+# Visualizing the entire dataset using PCA.
+
+# Performing normalization for visualization of results.
+vsd <- vst(dds_master_human, blind = FALSE)
+
+# Creating principal component plot of variance stabilized data.
+# Most of the variance in the data is explained by the infection status.
+pcaData <- plotPCA(vsd, intgroup = c("Phenotype", "Infection"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC1, y = PC2)) +
+  geom_point(aes(color = Phenotype, shape = Infection), size = 3, alpha = 0.8) +
+  stat_ellipse(aes(color = Phenotype, linetype = Infection)) +
+  labs(x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c(HC = "blue4", DM = "deeppink3")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+ggsave(filename = "output/DuSe_PCA_no_DM16-.svg", height = 3, width = 4, units = "in")
+
+# PC2 shows Experiment 3 is a clear outlier.
+pcaData <- plotPCA(vsd, intgroup = c("Infection", "Experiment"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC1, y = PC2, shape = Infection)) +
+  geom_point(aes(color = Experiment), size = 3) +
+  labs(x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c(HC = "blue4", DM = "deeppink3")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+ggsave(filename = "output/DuSe_PCA_experiment_no_DM16-.svg", height = 4, width = 5, units = "in")
+
+# No clear effect of NovaSeqRun.
+pcaData <- plotPCA(vsd, intgroup = c("Infection", "NovaSeqRun"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC1, y = PC2, shape = Infection)) +
+  geom_point(aes(color = NovaSeqRun), size = 3) +
+  labs(x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c(HC = "blue4", DM = "deeppink3")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+ggsave(filename = "output/DuSe_PCA_NovaRun_no_DM16-.svg", height = 4, width = 5, units = "in")
+
+# Effect of sex. Some capture by PC2.
+pcaData <- plotPCA(vsd, intgroup = c("Infection", "Sex"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC1, y = PC2, shape = Infection)) +
+  geom_point(aes(color = Sex), size = 3, alpha = 0.8) +
+  labs(x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c("gray40", "deepskyblue")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+# Effect of sex with PC2 vs PC3. PC3 captures sex pretty cleanly.
+pcaData <- plotPCA(vsd, intgroup = c("Infection", "Sex"), returnData = TRUE, pcsToUse = c(2, 3))
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC2, y = PC3, shape = Infection)) +
+  geom_point(aes(color = Sex), size = 3, alpha = 0.8) +
+  labs(x = paste0("PC2: ", percentVar[1], "% variance"), 
+       y = paste0("PC3: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c(f = "gray40", m = "deepskyblue")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+ggsave(filename = "output/DuSe_PCA_Sex_no_DM16-.svg", height = 4, width = 5, units = "in")
+
+```
+
+
+## °HC: Infected vs Uninfected
+
+12,261 significant genes, 5,950 genes higher in infected group, 6,311 lower. There appears to be a batch effect of experiment 3 vs all other experiments. Also a relatively large effect of sex. HC05 (both infected and uninfected) seems to be expressing more of all differentially expressed genes.
+
+```{r, message = F, warning = F}
+# Preparing dds object by selecting IDs of interest.
+ids <- MetadataHuman |> 
+  filter(Phenotype == "HC") |> 
+  rownames()
+
+dds <- dds_master_human[, ids]
+
+# Specifying design for this analysis.
+design(dds) <- formula("~ SampleID + Infection")
+
+# Releveling SampleID after removal of samples. DESeq2 won't run on the filtered dataset unless you do this.
+dds$SampleID <- droplevels(dds$SampleID)
+
+# Running differential expression analysis.
+dds <- DESeq(dds)
+
+# Keeping only genes that had at least 1 count in at least 12 people.
+keep <- rowSums(counts(dds) > 0) >= 12
+dds <- dds[keep,]
+```
+
+### Extracting results
+
+```{r, message = F, warning = F}
+# Identifying name of comparison for extracting results.
+# resultsNames(dds)
+
+# Extracting results.
+res <- results(dds, name = "Infection_Infected_vs_Uninfected", alpha = 0.05)
+
+# Summarizing results. 5,950 genes higher in infected group, 6,311 lower.
+summary(res)
+
+# Ordering results based on p-value and adding gene names/normalized counts.
+resOrdered <- res |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  arrange(desc(abs(stat))) |> 
+  left_join(gene_annotation_human) |> 
+  left_join(dds |> counts(normalized = TRUE) |> as.data.frame() |> rownames_to_column("gene_id"))
+
+hc_infected_uninfected_results <- resOrdered
+
+write_xlsx(hc_infected_uninfected_results, "output/hc_infected_uninfected_results.xlsx")
+
+
+### count DEGs
+upregulated_genes <- hc_infected_uninfected_results[hc_infected_uninfected_results$padj <= 0.05 & 
+                                                   hc_infected_uninfected_results$log2FoldChange >= 0.585, ]
+downregulated_genes <- hc_infected_uninfected_results[hc_infected_uninfected_results$padj <= 0.05 & 
+                                                     hc_infected_uninfected_results$log2FoldChange <= -0.585, ]
+
+# Count the number of upregulated and downregulated genes
+num_upregulated <- nrow(upregulated_genes)
+num_downregulated <- nrow(downregulated_genes)
+
+print(num_downregulated)
+print(num_upregulated)
+
+```
+
+
+## °DM: Infected vs Uninfected
+
+Excluded DM16_01.
+
+11,298 significant genes, 5,563 genes higher in infected group, 5,735 lower. There appears to be a batch effect of experiment 3 vs all other experiments. Also a relatively large effect of sex. DM16 (uninfected) seems to be expressing more of all differentially expressed genes, perhaps it was accidentally infected but at a lower dose? Note it also had much lower total reads than other samples.
+
+```{r, message = F, warning = F}
+# Preparing dds object by selecting IDs of interest and excluding outlier DM16_01. 
+ids <- MetadataHuman |> 
+  filter(Phenotype == "DM",
+         Run != "DM16_1_S9_R1_001Aligned.sortedByCoord.out") |> 
+  rownames()
+
+dds <- dds_master_human[, ids]
+
+# Specifying design for this analysis.
+design(dds) <- formula("~ SampleID + Infection")
+
+# Releveling SampleID after removal of samples. DESeq2 won't run on the filtered dataset unless you do this.
+dds$SampleID <- droplevels(dds$SampleID)
+
+# Running differential expression analysis.
+dds <- DESeq(dds)
+
+# Keeping only genes that had at least 1 count in at least 12 people.
+keep <- rowSums(counts(dds) > 0) >= 12
+dds <- dds[keep,]
+```
+
+### Extracting results
+
+```{r, message = F, warning = F}
+# Identifying name of comparison for extracting results.
+# resultsNames(dds)
+
+# Extracting results.
+res <- results(dds, name = "Infection_Infected_vs_Uninfected", alpha = 0.05)
+
+# Summarizing results. 6260 up- and 6449 down regulated. 
+summary(res)
+
+# Ordering results based on p-value and adding gene names/normalized counts.
+resOrdered <- res |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  arrange(desc(abs(stat))) |> 
+  left_join(gene_annotation_human) |> 
+  left_join(dds |> counts(normalized = TRUE) |> as.data.frame() |> rownames_to_column("gene_id"))
+
+dm_infected_uninfected_results <- resOrdered
+
+write_xlsx(dm_infected_uninfected_results, "output/dm_infected_uninfected_results.xlsx")
+
+
+### count DEGs
+upregulated_genes <- dm_infected_uninfected_results[dm_infected_uninfected_results$padj <= 0.05 & 
+                                                   dm_infected_uninfected_results$log2FoldChange >= 0.585, ]
+downregulated_genes <- dm_infected_uninfected_results[dm_infected_uninfected_results$padj <= 0.05 & 
+                                                     dm_infected_uninfected_results$log2FoldChange <= -0.585, ]
+
+# Count the number of upregulated and downregulated genes
+num_upregulated <- nrow(upregulated_genes)
+num_downregulated <- nrow(downregulated_genes)
+
+print(num_downregulated)
+print(num_upregulated)
+```
+
+
+
+## °Infection effect 
+(in DM vs HC) 
+
+No significant genes.
+
+```{r, message = F, warning = F}
+# Preparing dds object by selecting IDs of interest.
+dds <- dds_master_human
+
+m1 <- model.matrix(~ Phenotype + Phenotype:ID_special + Phenotype:Infection, MetadataHuman)
+
+# all.zero <- apply(m1, 2, function(x) all(x == 0))
+# 
+# idx <- which(all.zero)
+# m1 <- m1[, -idx]
+
+# Running differential expression analysis.
+dds <- DESeq(dds, full = m1)
+
+# Keeping only genes that had at least 1 count in at least 12 people.
+keep <- rowSums(counts(dds) > 0) >= 12
+dds <- dds[keep,]
+
+# Identifying name of comparison for extracting results.
+# resultsNames(dds)
+
+# Extracting results.
+res <- results(dds, contrast = list("PhenotypeDM.InfectionInfected", "PhenotypeHC.InfectionInfected"), alpha = 0.05)
+
+# Summarizing results.
+summary(res)
+
+# Ordering results based on p-value and adding gene names/normalized counts.
+resOrdered <- res[order(res$pvalue),] |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  arrange(desc(abs(stat))) |> 
+  left_join(gene_annotation_human) |> 
+  left_join(dds |> counts(normalized = TRUE) |> as.data.frame() |> rownames_to_column("gene_id"))
+
+interaction_results <- resOrdered
+```
+
+### PCA
+
+```{r, message = F, warning = F}
+# Performing two types of normalization for visualization of results.
+vsd <- vst(dds, blind = FALSE)
+
+# Creating principal component plot of variance stabilized data.
+pcaData <- plotPCA(vsd, intgroup = c("Infection", "Phenotype"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC1, y = PC2, shape = Phenotype)) +
+  geom_point(aes(color = Infection), size = 3, alpha = 0.7) +
+  stat_ellipse(aes(color = Infection, linetype = Phenotype)) +
+  labs(title = "",
+       x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c("gray40", "darkorange2")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+rm(pcaData, percentVar)
+```
+
+### Infection effect calculation 
+
+```{r}
+# Combining results and calculating difference between infection effect in DM vs HC.
+combined_results <- hc_infected_uninfected_results |> 
+  rowid_to_column("rank_hc") |> 
+  select(gene_id, gene_name, l2fc_hc = log2FoldChange, stat_hc = stat, pvalue_hc = pvalue, padj_hc = padj, rank_hc) |> 
+  left_join(dm_infected_uninfected_results |> 
+    rowid_to_column("rank_dm") |> 
+    select(gene_id, gene_name, l2fc_dm = log2FoldChange, stat_dm = stat, pvalue_dm = pvalue, padj_dm = padj, rank_dm)) |> 
+  filter(!is.na(l2fc_dm)) |> 
+  mutate(diff = abs(l2fc_dm) - abs(l2fc_hc))
+
+
+# Plotting difference between DM L2FC and HC L2FC (density plot).
+combined_results |> 
+  filter(padj_hc < 0.05) |> 
+  ggplot(aes(x = diff)) +
+  geom_vline(xintercept = 0) +
+  geom_density(fill = "darkorange", alpha = 0.5) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "Difference in log2FC (DM vs HC)") +
+  theme_bw()
+
+ggsave(filename = "output/DuSe_Density_L2FC.svg", height = 4, width = 6, units = "in")
+
+# Plotting difference between DM L2FC and HC L2FC (boxplot).
+combined_results |> 
+  filter(padj_hc < 0.05) |> 
+  ggplot(aes(x = diff)) +
+  geom_vline(xintercept = 0) +
+  geom_boxplot() +
+  labs(x = "Difference in log2FC (DM vs HC)") +
+  theme_bw() +
+  theme(axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        panel.grid.major.y = element_blank(),
+        panel.grid.minor.y = element_blank()) 
+
+ggsave(filename = "output/DuSe_Boxplot_L2FC.svg", height = 4, width = 6, units = "in")
+```
+
+
+
+
+#.
+# > Mtb
+
+Analysing the gene expression of Mycobacterium tuberculosis H37Rv. 
+
+## Preparing master DESeq dataset
+
+```{r}
+# Create master DESeqDataSet (Mtb). Note the design is irrelevant in this step, it just needs one to generate the object.
+dds_master_mtb <- DESeqDataSetFromMatrix(countData = CountTableMtb, 
+                                         colData = MetadataMtb, 
+                                         design = ~ Condition + Experiment + NovaSeqRun)
+```
+
+### PCA
+
+```{r}
+# Visualizing the entire dataset using PCA.
+# Performing normalization for visualization of results.
+vsd <- vst(dds_master_mtb, blind = FALSE)
+
+# Creating principal component plot of variance stabilized data.
+# Most of the variance in the data is explained by the condition and the one outlier (Mtb6).
+pcaData <- plotPCA(vsd, intgroup = c("Condition"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC1, y = PC2)) +
+  geom_point(aes(color = Condition, shape = Condition), size = 3, alpha = 0.75) +
+  stat_ellipse(aes(color = Condition, linetype = Condition)) +
+  labs(title = "Mycobacterium tuberculosis",
+       x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c(Mtb_only = "green4", Intracellular_HC = "blue4", Intracellular_DM = "deeppink3")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+ggsave(filename = "output/DuSe_PCA_Mtb.svg", height = 3, width = 4, units = "in")
+```
+
+```{r}
+# Experiments seem to group closer together.
+pcaData <- plotPCA(vsd, intgroup = c("Condition", "Experiment"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC1, y = PC2, shape = Condition)) +
+  geom_point(aes(color = Experiment), size = 3) +
+  labs(title = "Mycobacterium tuberculosis",
+       x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c(Mtb_only = "green4", Intracellular_HC = "blue4", Intracellular_DM = "deeppink3")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+
+# No clear effect of NovaSeqRun.
+pcaData <- plotPCA(vsd, intgroup = c("Condition", "NovaSeqRun"), returnData = TRUE)
+percentVar <- round(100 * attr(pcaData, "percentVar"))
+ggplot(pcaData, aes(x = PC1, y = PC2, shape = Condition)) +
+  geom_point(aes(color = NovaSeqRun), size = 3) +
+  labs(title = "Mycobacterium tuberculosis",
+       x = paste0("PC1: ", percentVar[1], "% variance"), 
+       y = paste0("PC2: ", percentVar[2], "% variance")) +
+  scale_color_discrete(type = c(Mtb_only = "green4", Intracellular_HC = "blue4", Intracellular_DM = "deeppink3")) +
+  theme_bw() +
+  theme(plot.title = element_text(hjust = 0.5))
+```
+
+
+## °Intracellular HC vs Mtb only
+
+987 differentially expressed genes, 486 higher in intracellular, 421 higher in Mtb alone. Most significant genes are largely poorly annotated. Slight batch effect of Mtb3, 5, and 3_1 compared to others. 
+
+```{r}
+# Preparing dds object by selecting IDs of interest.
+ids <- MetadataMtb |> 
+  filter(Condition %in% c("Mtb_only", "Intracellular_HC"),
+         SampleID != "Mtb6") |> 
+  rownames()
+
+dds <- dds_master_mtb[, ids]
+
+# Specifying design for this analysis.
+design(dds) <- formula("~ Condition")
+
+# Releveling Condition after removal of samples. DESeq2 won't run on the filtered dataset unless you do this.
+dds$Condition <- droplevels(dds$Condition)
+
+# Running differential expression analysis.
+dds <- DESeq(dds)
+
+# Keeping only genes that had at least 1 count in at least 10 samples.
+keep <- rowSums(counts(dds) > 0) >= 10
+dds <- dds[keep,]
+```
+
+### Extracting results
+
+```{r}
+# Identifying name of comparison for extracting results.
+resultsNames(dds)
+
+# Extracting results.
+res <- results(dds, name = "Condition_Intracellular_HC_vs_Mtb_only", alpha = 0.05)
+
+# Summarizing results. 486 up and 421 down. 
+summary(res)
+
+# Ordering results based on p-value and adding gene names/normalized counts.
+resOrdered <- res[order(res$pvalue),] |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  left_join(dds |> counts(normalized = TRUE) |> as.data.frame() |> rownames_to_column("gene_id"))
+
+HC_vs_MtbOnly_results <- resOrdered
+
+write_xlsx(HC_vs_MtbOnly_results, "output/HC_vs_MtbOnly_results.xlsx")
+
+
+
+
+### count DEGs
+upregulated_genes <- HC_vs_MtbOnly_results[HC_vs_MtbOnly_results$padj <= 0.05 & 
+                                                   HC_vs_MtbOnly_results$log2FoldChange >= 0.585, ]
+downregulated_genes <- HC_vs_MtbOnly_results[HC_vs_MtbOnly_results$padj <= 0.05 & 
+                                                     HC_vs_MtbOnly_results$log2FoldChange <= -0.585, ]
+
+# Count the number of upregulated and downregulated genes
+num_upregulated <- nrow(upregulated_genes)
+num_downregulated <- nrow(downregulated_genes)
+
+print(num_downregulated)
+print(num_upregulated)
+```
+
+
+## °Intracellular DM vs Mtb Only
+
+Excluded Mtb6. 651 differentially expressed genes, 647 higher in intracellular, 548 higher in alone. Appears to be the same DEGs as for HC macrophages.
+
+```{r}
+# Preparing dds object by selecting IDs of interest. 
+ids <- MetadataMtb |> 
+  filter(Condition %in% c("Mtb_only", "Intracellular_DM"),
+         SampleID != "Mtb6") |> 
+  rownames()
+
+dds <- dds_master_mtb[, ids]
+
+# Specifying design for this analysis.
+design(dds) <- formula("~ Condition")
+
+# Releveling Condition after removal of samples. DESeq2 won't run on the filtered dataset unless you do this.
+dds$Condition <- droplevels(dds$Condition)
+
+# Running differential expression analysis.
+dds <- DESeq(dds)
+
+# Keeping only genes that had at least 1 count in at least 10 samples.
+keep <- rowSums(counts(dds) > 0) >= 10
+dds <- dds[keep,]
+```
+
+### Extracting results
+
+```{r}
+# Identifying name of comparison for extracting results.
+# resultsNames(dds)
+
+# Extracting results.
+res <- results(dds, name = "Condition_Intracellular_DM_vs_Mtb_only", alpha = 0.05)
+
+# Summarizing results. 624 up and 624 down. 
+summary(res)
+
+# Ordering results based on p-value and adding gene names/normalized counts.
+resOrdered <- res[order(res$pvalue),] |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  left_join(dds |> counts(normalized = TRUE) |> as.data.frame() |> rownames_to_column("gene_id"))
+
+DM_vs_MtbOnly_results <- resOrdered
+
+write_xlsx(DM_vs_MtbOnly_results, "output/DM_vs_MtbOnly_results.xlsx")
+
+
+
+### count DEGs
+upregulated_genes <- DM_vs_MtbOnly_results[DM_vs_MtbOnly_results$padj <= 0.05 & 
+                                                   DM_vs_MtbOnly_results$log2FoldChange >= 0.585, ]
+downregulated_genes <- DM_vs_MtbOnly_results[DM_vs_MtbOnly_results$padj <= 0.05 & 
+                                                     DM_vs_MtbOnly_results$log2FoldChange <= -0.585, ]
+
+# Count the number of upregulated and downregulated genes
+num_upregulated <- nrow(upregulated_genes)
+num_downregulated <- nrow(downregulated_genes)
+
+print(num_downregulated)
+print(num_upregulated)
+```
+
+
+
+## °Mtb effect
+
+(Intracellular DM vs intracellular HC) 
+
+The ranks of the genes are largely the same between HC and DM. There seems to be a slight increase for absolute fold changes in DM compared to HC.
+
+```{r}
+# Preparing dds object by selecting IDs of interest.
+ids <- MetadataMtb |> 
+  filter(Condition %in% c("Intracellular_HC", "Intracellular_DM")) |> 
+  rownames()
+
+dds <- dds_master_mtb[, ids]
+
+# Specifying design for this analysis.
+design(dds) <- formula("~ Condition")
+
+# Releveling Condition after removal of samples. DESeq2 won't run on the filtered dataset unless you do this.
+dds$Condition <- droplevels(dds$Condition)
+
+# Running differential expression analysis.
+dds <- DESeq(dds)
+
+# Keeping only genes that had at least 1 count in at least 10 samples.
+keep <- rowSums(counts(dds) > 0) >= 10
+dds <- dds[keep,]
+```
+
+### Extracting results
+
+```{r}
+# Identifying name of comparison for extracting results.
+# resultsNames(dds)
+
+# Extracting results.
+res <- results(dds, name = "Condition_Intracellular_DM_vs_Intracellular_HC", alpha = 0.05)
+
+# Summarizing results. No significant genes.
+summary(res)
+
+# Ordering results based on p-value and adding gene names/normalized counts.
+resOrdered <- res[order(res$pvalue),] |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  left_join(dds |> counts(normalized = TRUE) |> as.data.frame() |> rownames_to_column("gene_id"))
+
+interaction_results <- resOrdered
+```
+
+### Mtb effect calculation
+
+```{r}
+# Combining results and calculating difference between infection effect in DM vs HC.
+combined_results_mtb <- HC_vs_MtbOnly_results |> 
+  rowid_to_column("rank_hc") |> 
+  select(gene_id, l2fc_hc = log2FoldChange, stat_hc = stat, pvalue_hc = pvalue, padj_hc = padj, rank_hc) |> 
+  left_join(DM_vs_MtbOnly_results |> 
+    rowid_to_column("rank_dm") |> 
+    select(gene_id, l2fc_dm = log2FoldChange, stat_dm = stat, pvalue_dm = pvalue, padj_dm = padj, rank_dm)) |> 
+  filter(!is.na(l2fc_dm)) |> 
+  mutate(diff = abs(l2fc_dm) - abs(l2fc_hc))
+
+# Plotting difference between DM L2FC and HC L2FC (density plot). 
+combined_results_mtb |> 
+  filter(padj_hc < 0.05) |> 
+  ggplot(aes(x = diff)) +
+  geom_vline(xintercept = 0) +
+  geom_density(fill = "green4", alpha = 0.4) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "Difference in log2FC (DM vs HC)") +
+  theme_bw()
+
+ggsave(filename = "output/DuSe_Mtb_DensityL2FC.svg", height = 4, width = 6, units = "in")
+
+# Plotting difference between DM L2FC and HC L2FC (boxplot).
+combined_results_mtb |> 
+  filter(padj_hc < 0.05) |> 
+  ggplot(aes(x = diff)) +
+  geom_vline(xintercept = 0) +
+  geom_boxplot() +
+  labs(x = "Difference in log2FC (DM vs HC)") +
+  theme_bw() +
+  theme(axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        panel.grid.major.y = element_blank(),
+        panel.grid.minor.y = element_blank())
+
+ggsave(filename = "output/DuSe_Mtb_Boxplot_L2FC.svg", height = 4, width = 6, units = "in")
+
+```
+
+#.
+
+# Extra barplots Mtb expression GOIs
+
+```{r}
+# Mtb genes with the strongest HC CYBB correlation: 
+genes <- c("PPE12","PPE59","Rv0909","Rv1531","Rv3430c","htrA","metA",
+           "mmpL2","mmpL9","nuoF","recA","PPE53")
+
+df <- HC_vs_MtbOnly_results %>%
+  filter(gene_id %in% genes) %>%
+  pivot_longer(-gene_id, names_to = "sample", values_to = "counts") %>%
+  mutate(condition = case_when(
+    grepl("^Mtb", sample) ~ "Mtb",
+    grepl("^HC", sample)  ~ "Intracellular Mtb"
+  )) %>%
+  filter(!is.na(condition)) %>%
+  mutate(condition = factor(condition, levels = c("Mtb", "Intracellular Mtb")))
+
+ggplot(df, aes(condition, counts, fill = condition)) +
+  stat_summary(fun = mean, geom = "bar", width = 0.7) +
+  geom_jitter(width = 0.15, size = 1.8, alpha = 0.8) +
+  facet_wrap(~gene_id, scales = "free_y") +
+  theme_bw() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+ggsave(filename = "output/DuSe_Mtb_Boxplot_CYBB_PPE_genes.svg", height = 6, width = 7, units = "in")
+
+
+
+
+# PE genes
+genes <- c("PE3","PE35","PPE12","PPE13","PPE24",
+           "PPE34","PPE35","PPE36","PPE5","PPE53","PPE54", "PPE59")
+
+df <- HC_vs_MtbOnly_results %>%
+  filter(gene_id %in% genes) %>%
+  pivot_longer(-gene_id, names_to = "sample", values_to = "counts") %>%
+  mutate(condition = case_when(
+    grepl("^Mtb", sample) ~ "Mtb",
+    grepl("^HC", sample)  ~ "Intracellular Mtb"
+  )) %>%
+  filter(!is.na(condition)) %>%
+  mutate(condition = factor(condition, levels = c("Mtb", "Intracellular Mtb")))
+
+ggplot(df, aes(condition, counts, fill = condition)) +
+  stat_summary(fun = mean, geom = "bar", width = 0.7) +
+  geom_jitter(width = 0.15, size = 1.8, alpha = 0.8) +
+  facet_wrap(~gene_id, scales = "free_y") +
+  theme_bw() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+ggsave(filename = "output/DuSe_Mtb_Boxplot_CYBB_PPE_genes.svg", height = 6, width = 7, units = "in")
+
+### Rv genes
+
+genes <- c("Rv0455c","Rv0487","Rv0909","Rv0986","Rv0987","Rv0988",
+           "Rv1047","Rv1199c","Rv1271c","Rv1313c","Rv1319c","Rv1320c")
+
+df <- HC_vs_MtbOnly_results %>%
+  filter(gene_id %in% genes) %>%
+  pivot_longer(-gene_id, names_to = "sample", values_to = "counts") %>%
+  mutate(condition = case_when(
+    grepl("^Mtb", sample) ~ "Mtb",
+    grepl("^HC", sample)  ~ "Intracellular Mtb"
+  )) %>%
+  filter(!is.na(condition)) %>%
+  mutate(condition = factor(condition, levels = c("Mtb", "Intracellular Mtb")))
+
+ggplot(df, aes(condition, counts, fill = condition)) +
+  stat_summary(fun = mean, geom = "bar", width = 0.7) +
+  geom_jitter(width = 0.15, size = 1.8, alpha = 0.8) +
+  facet_wrap(~gene_id, scales = "free_y") +
+  theme_bw() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+ggsave(filename = "output/DuSe_Mtb_Boxplot_CYBB_Rv_genes.svg", height = 6, width = 7, units = "in")
+
+
+
+### Mixed genes
+
+genes <- c("aceE","bfrA","ctaC","ctpE","dnaA","dnaN","drrA","drrC","eccA5","eccCa1","espE","esxK")
+
+df <- HC_vs_MtbOnly_results %>%
+  filter(gene_id %in% genes) %>%
+  pivot_longer(-gene_id, names_to = "sample", values_to = "counts") %>%
+  mutate(condition = case_when(
+    grepl("^Mtb", sample) ~ "Mtb",
+    grepl("^HC", sample)  ~ "Intracellular Mtb"
+  )) %>%
+  filter(!is.na(condition)) %>%
+  mutate(condition = factor(condition, levels = c("Mtb", "Intracellular Mtb")))
+
+ggplot(df, aes(condition, counts, fill = condition)) +
+  stat_summary(fun = mean, geom = "bar", width = 0.7) +
+  geom_jitter(width = 0.15, size = 1.8, alpha = 0.8) +
+  facet_wrap(~gene_id, scales = "free_y") +
+  theme_bw() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+ggsave(filename = "output/DuSe_Mtb_Boxplot_CYBB_Mixed_genes.svg", height = 6, width = 7, units = "in")
+
+
+### Fad genes
+
+genes <- c("fadD22","fadD23","fadD25","fadD29","fadD30",
+  "fdxC","folP2","garA","hadA","htrA","kshA","leuA")
+
+df <- HC_vs_MtbOnly_results %>%
+  filter(gene_id %in% genes) %>%
+  pivot_longer(-gene_id, names_to = "sample", values_to = "counts") %>%
+  mutate(condition = case_when(
+    grepl("^Mtb", sample) ~ "Mtb",
+    grepl("^HC", sample)  ~ "Intracellular Mtb"
+  )) %>%
+  filter(!is.na(condition)) %>%
+  mutate(condition = factor(condition, levels = c("Mtb", "Intracellular Mtb")))
+
+ggplot(df, aes(condition, counts, fill = condition)) +
+  stat_summary(fun = mean, geom = "bar", width = 0.7) +
+  geom_jitter(width = 0.15, size = 1.8, alpha = 0.8) +
+  facet_wrap(~gene_id, scales = "free_y") +
+  theme_bw() +
+  theme(
+    legend.position = "none",
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+ggsave(filename = "output/DuSe_Mtb_Boxplot_CYBB_Fad_genes.svg", height = 6, width = 7, units = "in")
+
+```
+
+#.
+
+#> Host-pathogen integration
+
+## Spearman
+
+! REVISED: THE MOST VARIABLE MTB GENES ACROSS - ALL - INFECTED SAMPLES ARE IDENTIFIED. 
+
+### Variable Mtb genes 
+The most variable genes in the infected conditions are identified by calculating the variance, which does work according to this: 
+1. Calculate the Mean (μ): Add up all the values and divide by the number of values.
+2. Calculate Deviations: Subtract the mean from each value.
+3. Square the Deviations: Square each deviation to make them positive.
+4. Calculate the Average of Squared Deviations: Sum all the squared deviations and divide by n. 
+
+```{r}
+# Identify top 500 most variable intraecllular Mtb genes across ALL intracellular Mtb samples (in HC and DM macrophages)
+
+# join HC and DM intracellular Mtb expression data 
+Mtb_intracellular <- HC_vs_MtbOnly_results |> 
+  left_join(DM_vs_MtbOnly_results, by = "gene_id")
+
+# Select columns of interest from expression data
+expression_data <- Mtb_intracellular |> 
+  select(gene_id, matches("2$"), -starts_with("Mtb")) # select only intracellular Mtb samples and filter Mtb only samples
+  
+# Calculate variance of Mtb genes across all samples
+variance_data <- expression_data |> 
+  rowwise() |> # Apply operations across rows
+  mutate(variance = var(c_across(ends_with("2")))) |> 
+  ungroup() |> # Remove rowwise grouping
+  arrange(desc(variance)) # Order by variance from highest to lowest
+
+# Select Top 500 most variable Mtb genes
+Top_Var_Mtb <- variance_data |> 
+  slice_head(n = 500) |> 
+  select(gene_id)
+
+write_xlsx(Top_Var_Mtb, "output/Top_Var_Mtb_genelist.xlsx")
+
+rm(variance_data, expression_data)
+```
+
+
+### GOIs Host
+
+Correlating genes of interest from the host (IFNy-signaling linked) with genes from Mtb.
+
+```{r}
+# Load list with GOIs for host. 
+GOIs_host <- read_excel("data/GOIs_host.xlsx")
+
+GOIs_host <- GOIs_host |>
+  rename(gene_name = "GOI_host",
+         gene_id = "gene")
+
+```
+
+#### MSMD HC
+
+Genes selected here for the host derive from known Mendelian susceptibility to mycobacterial disease (MSMD)-causing genes in literature. 
+
+Correlation with top 500 most variable genes of intracellular Mtb across ALL infected samples (Mtb in HC and DM macrophages). 
+
+```{r}
+# For HC. 
+
+### Genes host.
+
+# Select GOIs for MSMD causing genes and filter and extract the genes as a list. 
+Host_genes <- GOIs_host |> 
+  filter(Function == "MSMD") |> 
+  pull(gene_id)
+
+# Identify Sample IDs for the Condition of Interest. 
+ids <- MetadataHuman |> 
+  filter(Condition == "Infected_HC") |> 
+  rownames()
+
+# Subset the Expression Data Based on Selected Samples. 
+dds <- dds_master_human[, ids]
+
+# Normalize the Data. 
+dds <- estimateSizeFactors(dds)
+
+# Extract and Filter Normalized Counts for Top Genes. 
+norm_counts_host <- counts(dds, normalized = T) |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  filter(gene_id %in% Host_genes) |> 
+  left_join(GOIs_host, by = "gene_id") |> # to join gene names 
+  select(gene_name, HC02_2:HC18_2)
+
+# Reshape Data. 
+transposed_host_counts <- norm_counts_host |> 
+  pivot_longer(!gene_name, names_to = "ID", values_to = "counts") |> 
+  pivot_wider(names_from = gene_name, values_from = counts)
+
+
+## Mtb genes (Intracellular HC).
+
+# Filter Sample IDs for the Condition of Interest. 
+ids <- MetadataMtb |> 
+  filter(Condition == "Intracellular_HC") |> 
+  rownames()
+
+# Subset Expression Data for Selected Samples. 
+dds_mtb <- dds_master_mtb[, ids]
+
+# Normalize data. 
+dds_mtb <- estimateSizeFactors(dds_mtb)
+
+
+# Extract and Filter Normalized Counts for Top Genes. 
+norm_counts_mtb <- counts(dds_mtb, normalized = T) |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  filter(gene_id %in% Top_Var_Mtb$gene_id) # select 500 most variable genes across ALL infected samples!
+
+# Reshape Data. 
+transposed_mtb_counts <- norm_counts_mtb |> 
+  pivot_longer(!gene_id, names_to = "ID", values_to = "counts") |> 
+  pivot_wider(names_from = gene_id, values_from = counts) #|> 
+  #column_to_rownames("ID")
+
+
+## Combine Host and Mtb Expression Counts. 
+all_counts <- transposed_host_counts |>
+  left_join(transposed_mtb_counts, by = "ID") |> 
+  column_to_rownames("ID") |> 
+  mutate(across(everything(), as.numeric))  # Ensure all columns are numeric 
+
+
+all_counts_MSMD_HC <- all_counts
+
+# Compute Correlation Matrix with Adjusted p-values. Select host columns and then pathogen columns to correlate. 
+tmp2 <- psych::corr.test(all_counts |> select(1:9), all_counts |> select(10:509), method = "spearman", adjust = "fdr")
+
+
+# Reshape the Correlation and p-value Matrices for Plotting. 
+meltedcorr <- reshape2::melt(tmp2$r)
+
+meltedp    <- reshape2::melt(tmp2$p.adj)|> 
+  rename(p.adj = value) # use p adj !!!!
+
+meltedp_1    <- reshape2::melt(tmp2$p) |>
+  rename(p.value = value) # here unadjusted p value is used
+
+# join columns
+meltedcorr1 <- left_join(meltedcorr, meltedp) |> 
+  left_join(meltedp_1)
+
+
+# Add Significance Stars.
+meltedcorr1$stars <- cut(meltedcorr1$p.adj, breaks = c(-Inf, 0.001, 0.01, 0.05, Inf), label = c("***", "**", "*", ""))
+
+# Ordering correlation strength. 
+meltedcorr1$Var1 <- fct_reorder(meltedcorr1$Var1, meltedcorr1$value, .desc = FALSE) # Human genes (y-axis)
+meltedcorr1$Var2 <- fct_reorder(meltedcorr1$Var2, meltedcorr1$value, .desc = FALSE) # Mtb genes (x-axis)
+
+
+meltedcorr1_MSMD_HC <- meltedcorr1
+
+
+# Plot the Correlation Heatmap. 
+ggplot(meltedcorr1, aes(x = Var2, y = Var1, fill = value)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "blue4", high = "red2", mid = "white",
+                       midpoint = 0, limit = c(-1, 1), space = "Lab",
+                       name = "Spearman\ncorrelation") +
+  theme(axis.text.x = element_blank(),   # removes x-axis gene labels
+        plot.title = element_text(size = 12, hjust = 0.5),
+        legend.title = element_text(size = 8)) +
+  geom_text(aes(label = stars), color = "black", size = 3) +
+  labs(
+    title = "Healthy controls",
+    x = "Intracellular Mtb genes (500 most variable across all HC and DM samples)",
+    y = "Infected macrophage genes"
+  )
+
+
+# # flip
+# ggplot(meltedcorr1, aes(x = Var2, y = Var1, fill = value)) +
+#   geom_tile(color = "white") +
+#   scale_fill_gradient2(low = "blue4", high = "red2", mid = "white",
+#                        midpoint = 0, limit = c(-1, 1), space = "Lab",
+#                        name = "Spearman\ncorrelation") +
+#   coord_flip() +
+#   theme(axis.text.y = element_blank(),
+#         axis.text.x = element_text(angle = 45, hjust = 1),
+#         axis.title.x = element_text(size = 9),
+#         plot.title = element_text(size = 12, hjust = 0.5),
+#         legend.title = element_text(size = 8)) +
+#   geom_text(aes(label = stars), color = "black", size = 3) +
+#   labs(
+#     title = "Healthy controls",
+#     x = "Intracellular Mtb genes (500 most variable across all HC and DM samples)",
+#     y = "Infected macrophage genes"
+#   )
+
+
+
+ggsave(filename = "output/Host_pathogen_Spearman_MSMD_MtbVariable_across_ALL.svg", height = 2, width = 12, units = "in")
+
+rm(meltedp1, tmp2, transposed_mtb_counts, norm_counts_mtb, dds_mtb, dds, ids, transposed_host_counts, norm_counts_host, meltedcorr1)
+```
+
+
+#### MSMD DM
+
+For DM, but now with the same most variable intracellular Mtb genes as for the HC group before using the 500 most variable across ALL infected samples. 
+
+```{r}
+# For DM. 
+
+### Genes host.
+
+# Select GOIs for MSMD causing genes and filter and extract the genes as a list. 
+Host_genes <- GOIs_host |> 
+  filter(Function == "MSMD") |> 
+  pull(gene_id)
+
+# Identify Sample IDs for the Condition of Interest. 
+ids <- MetadataHuman |> 
+  filter(Condition == "Infected_DM") |> 
+  rownames()
+
+# Subset the Expression Data Based on Selected Samples. 
+dds <- dds_master_human[, ids]
+
+# Normalize the Data. 
+dds <- estimateSizeFactors(dds)
+
+# Extract and Filter Normalized Counts for Top Genes. 
+norm_counts_host <- counts(dds, normalized = T) |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  filter(gene_id %in% Host_genes) |> 
+  left_join(GOIs_host, by = "gene_id") |> # to join gene names 
+  select(gene_name, DM02_2:DM18_2)
+
+# Reshape Data. 
+transposed_host_counts <- norm_counts_host |> 
+  pivot_longer(!gene_name, names_to = "ID", values_to = "counts") |> 
+  pivot_wider(names_from = gene_name, values_from = counts)
+
+
+## Mtb genes (Intracellular DM).
+
+# Filter Sample IDs for the Condition of Interest. 
+ids <- MetadataMtb |> 
+  filter(Condition == "Intracellular_DM") |> 
+  rownames()
+
+# Subset Expression Data for Selected Samples. 
+dds_mtb <- dds_master_mtb[, ids]
+
+# Normalize data. 
+dds_mtb <- estimateSizeFactors(dds_mtb)
+
+
+# Extract and Filter Normalized Counts for Top Genes. 
+norm_counts_mtb <- counts(dds_mtb, normalized = T) |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  filter(gene_id %in% Top_Var_Mtb$gene_id) # select 500 most variable genes across ALL infected samples!
+
+# Reshape Data. 
+transposed_mtb_counts <- norm_counts_mtb |> 
+  pivot_longer(!gene_id, names_to = "ID", values_to = "counts") |> 
+  pivot_wider(names_from = gene_id, values_from = counts) #|> 
+  #column_to_rownames("ID")
+
+
+## Combine Host and Mtb Expression Counts. 
+all_counts <- transposed_host_counts |>
+  left_join(transposed_mtb_counts, by = "ID") |> 
+  column_to_rownames("ID") |> 
+  mutate(across(everything(), as.numeric))  # Ensure all columns are numeric 
+
+
+all_counts_MSMD_DM <- all_counts
+
+# Compute Correlation Matrix with Adjusted p-values. Select host columns and then pathogen columns to correlate. 
+tmp2 <- psych::corr.test(all_counts |> select(1:9), all_counts |> select(10:509), method = "spearman", adjust = "fdr")
+
+
+# Reshape the Correlation and p-value Matrices for Plotting. 
+meltedcorr <- reshape2::melt(tmp2$r)
+
+meltedp    <- reshape2::melt(tmp2$p.adj)|> 
+  rename(p.adj = value) # use p adj !!!!
+
+meltedp_1    <- reshape2::melt(tmp2$p) |>
+  rename(p.value = value) # here unadjusted p value is used
+
+# join columns
+meltedcorr1 <- left_join(meltedcorr, meltedp) |> 
+  left_join(meltedp_1)
+
+
+# Add Significance Stars.
+meltedcorr1$stars <- cut(meltedcorr1$p.adj, breaks = c(-Inf, 0.001, 0.01, 0.05, Inf), label = c("***", "**", "*", ""))
+
+# Ordering correlation strength. 
+meltedcorr1$Var1 <- fct_reorder(meltedcorr1$Var1, meltedcorr1$value, .desc = FALSE) # Human genes (y-axis)
+meltedcorr1$Var2 <- fct_reorder(meltedcorr1$Var2, meltedcorr1$value, .desc = FALSE) # Mtb genes (x-axis)
+
+
+meltedcorr1_MSMD_DM <- meltedcorr1
+
+
+# Plot the Correlation Heatmap. 
+ggplot(meltedcorr1, aes(x = Var2, y = Var1, fill = value)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "blue4", high = "red2", mid = "white",
+                       midpoint = 0, limit = c(-1, 1), space = "Lab",
+                       name = "Spearman\ncorrelation") +
+  theme(axis.text.x = element_blank(),   # removes x-axis gene labels
+        plot.title = element_text(size = 12, hjust = 0.5)) +
+  geom_text(aes(label = stars), color = "black", size = 3) +
+  labs(
+    title = "Type 1 diabetes",
+    x = "Intracellular Mtb genes (500 most variable across all HC and DM samples)",
+    y = "Infected macrophage genes"
+  )
+
+# order MSMD genes on y axis
+gene_order <- c("CYBB", "IFNGR1", "IFNGR2", "IRF8", "IL12RB1", "IL12B", "STAT1", "IKBKG", "ISG15")
+meltedcorr1$Var1 <- factor(meltedcorr1$Var1, levels = rev(c(gene_order, setdiff(unique(meltedcorr1$Var1), gene_order))))
+
+ggplot(meltedcorr1, aes(x = Var2, y = Var1, fill = value)) +
+  geom_tile(color = "white") +
+  scale_fill_gradient2(low = "blue4", high = "red2", mid = "white",
+                       midpoint = 0, limit = c(-1, 1), space = "Lab",
+                       name = "Spearman\ncorrelation") +
+  theme(axis.text.x = element_blank(),
+        plot.title = element_text(size = 12, hjust = 0.5),
+        legend.title = element_text(size = 8)) +
+  geom_text(aes(label = stars), color = "black", size = 3) +
+  labs(
+    title = "Type 1 diabetes",
+    x = "Intracellular Mtb genes (500 most variable across all HC and DM samples)",
+    y = "Infected macrophage genes"
+  )
+
+
+# # flip
+# ggplot(meltedcorr1, aes(x = Var2, y = Var1, fill = value)) +
+#   geom_tile(color = "white") +
+#   scale_fill_gradient2(low = "blue4", high = "red2", mid = "white",
+#                        midpoint = 0, limit = c(-1, 1), space = "Lab",
+#                        name = "Spearman\ncorrelation") +
+#   coord_flip() +
+#   theme(axis.text.y = element_blank(),
+#         axis.text.x = element_text(angle = 45, hjust = 1),
+#         axis.title.x = element_text(size = 9),
+#         plot.title = element_text(size = 12, hjust = 0.5),
+#         legend.title = element_text(size = 8)) +
+#   geom_text(aes(label = stars), color = "black", size = 3) +
+#   labs(
+#     title = "Type 1 diabetes",
+#     x = "Intracellular Mtb genes (500 most variable across all HC and DM samples)",
+#     y = "Infected macrophage genes"
+#   )
+
+
+
+ggsave(filename = "output/Host_pathogen_Spearman_MSMD_MtbVariable_across_ALL_DM.svg", height = 2, width = 12, units = "in")
+
+rm(meltedp1, tmp2, transposed_mtb_counts, norm_counts_mtb, dds_mtb, dds, ids, transposed_host_counts, norm_counts_host, meltedcorr1)
+```
+
+#### Boxplot MSMD
+
+Boxplot
+
+Plot comparisons of spearman correlations of MSMD genes between HC and DM macrophages. 
+
+```{r}
+# Add a 'Phenotype' column to each melted dataframe for HC and DM
+meltedcorr1_MSMD_HC <- meltedcorr1_MSMD_HC |> mutate(Phenotype = "HC")
+meltedcorr1_MSMD_DM <- meltedcorr1_MSMD_DM |> mutate(Phenotype = "DM")
+
+# Combine the two dataframes into one
+combined_corr_data <- bind_rows(meltedcorr1_MSMD_HC, meltedcorr1_MSMD_DM)
+
+# Calculate mean correlations for HC and DM
+mean_corr_MSMD_HC <- meltedcorr1_MSMD_HC |>
+  group_by(Var1) |>
+  summarise(
+    mean_correlation = mean(value, na.rm = TRUE),
+    num_significant_positive = sum(value > 0 & stars %in% c("***", "**", "*"), na.rm = TRUE),
+    num_significant_negative = sum(value < 0 & stars %in% c("***", "**", "*"), na.rm = TRUE))
+
+mean_corr_MSMD_DM <- meltedcorr1_MSMD_DM |>
+  group_by(Var1) |>
+  summarise(
+    mean_correlation = mean(value, na.rm = TRUE),
+    num_significant_positive = sum(value > 0 & stars %in% c("***", "**", "*"), na.rm = TRUE),
+    num_significant_negative = sum(value < 0 & stars %in% c("***", "**", "*"), na.rm = TRUE))
+
+# Combine mean correlation data for both HC and DM
+mean_corr_combined <- bind_rows(
+  mean_corr_MSMD_HC |> mutate(Phenotype = "HC"),
+  mean_corr_MSMD_DM |> mutate(Phenotype = "DM"))
+
+# Reorder 'Phenotype' to ensure HC comes before DM
+combined_corr_data$Phenotype <- factor(combined_corr_data$Phenotype, levels = c("HC", "DM"))
+mean_corr_combined$Phenotype <- factor(mean_corr_combined$Phenotype, levels = c("HC", "DM"))
+
+# Plot the boxplot for HC and DM side by side for each host gene
+ggplot(combined_corr_data, aes(x = Var1, y = value, fill = Phenotype)) +
+  geom_boxplot(outlier.size = 1, color = "black", alpha = 0.8, width = 0.6, position = position_dodge(width = 0.8)) +
+  # Add the mean red dots at the correct position
+  geom_point(data = mean_corr_combined, 
+             aes(x = Var1, y = mean_correlation), 
+             color = "gray10", 
+             size = 3, 
+             shape = 18, position = position_dodge(width = 0.8)) +  # Position dodge ensures the dot is correctly placed
+  scale_x_discrete(labels = function(x) gsub("\\.", "\n", x)) +  # Format x-axis labels for better readability
+  scale_fill_manual(values = c("HC" = "blue3", "DM" = "deeppink3")) +  # Directly define colors here
+  labs(
+    title = "Correlation of MSMD host genes and top 500 variable Mtb genes during infection",
+    x = "",
+    y = "Spearman correlation coefficient"
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 0, hjust = 0.5),
+    plot.title = element_text(size = 14, hjust = 0.5),
+    axis.title = element_text(size = 12),
+    legend.position = "right")
+
+ggsave(filename = "output/Host_pathogen_Boxplot_Spearman_MSMD_top500Mtb_all.svg", height = 5, width = 12, units = "in")
+
+rm(combined_corr_data, mean_corr_MSMD_DM, mean_corr_MSMD_HC)
+```
+
+Number of positive and negative significant correlations MSMD genes. 
+
+```{r}
+# Pivot data for barplot: counts of significant correlations
+correlation_counts <- mean_corr_combined |>
+  select(Var1, Phenotype, num_significant_positive, num_significant_negative) |>
+  pivot_longer(
+    cols = c(num_significant_positive, num_significant_negative),
+    names_to = "CorrelationType",
+    values_to = "Count"
+  ) |>
+  mutate(CorrelationType = recode(CorrelationType,
+                                  "num_significant_positive" = "Positive",
+                                  "num_significant_negative" = "Negative"))
+
+# Optional: Reorder host genes by total significant correlations for better visualization
+correlation_counts <- correlation_counts |>
+  group_by(Var1) |>
+  mutate(Total = sum(Count)) |>
+  ungroup() |>
+  mutate(Var1 = fct_reorder(Var1, Total))
+
+# Plot barplot of significant correlations
+ggplot(correlation_counts, aes(x = Var1, y = Count, fill = CorrelationType)) +
+  geom_bar(stat = "identity", position = "stack", width = 0.7, color = "black") +
+  facet_wrap(~Phenotype) +
+  scale_fill_manual(values = c("Positive" = "green4", "Negative" = "skyblue")) +  # Red for positive, blue for negative
+  labs(
+    title = "Number of significant correlations\nof MSMD genes (host) versus top 500 variable Mtb genes",
+    x = "Host Genes",
+    y = "Count of significant correlations",
+    fill = ""
+  ) +
+  theme_bw() +
+  theme(
+    axis.text.x = element_text(angle = 90, hjust = 1, size = 9),
+    plot.title = element_text(size = 14, hjust = 0.5),
+    axis.title = element_text(size = 12),
+    legend.position = "right")
+
+
+ggsave(filename = "output/Host_pathogen_Boxplot_Spearman_MSMD_top500Mtb_counts_correlations.svg", height = 5, width = 8, units = "in")
+
+# count correlations
+# Table: positive and negative significant correlations per gene and phenotype
+correlation_table <- mean_corr_combined |>
+  select(Var1, Phenotype,
+         num_significant_positive,
+         num_significant_negative) |>
+  arrange(Phenotype, Var1)
+
+correlation_table
+
+
+rm(correlation_counts)
+```
+
+#### list for STRINGR
+
+```{r}
+list_hc <- meltedcorr1_MSMD_HC |>
+  filter(Var1 == "CYBB") |> 
+  filter(p.adj < 0.05)
+
+# --> 102 significant positive correlations 
+
+write_xlsx(list_hc, "output/CYBB_correlating_genes_HC.xlsx")
+```
+
+#### Linear regression plots
+
+```{r}
+# Linear regression plots 
+Gene1 <- "CYBB"
+Gene2 <- "PPE12"
+
+# Select IL12B and aceE data for both HC and DM, including Phenotype information
+data_hc <- all_counts_MSMD_HC |>
+  as.data.frame() |>
+  rownames_to_column("ID") |>
+  select(ID, any_of(Gene1), any_of(Gene2)) |>
+  mutate(Phenotype = "HC")
+
+data_dm <- all_counts_MSMD_DM |>
+  as.data.frame() |>
+  rownames_to_column("ID") |>
+  select(ID, any_of(Gene1), any_of(Gene2)) |>
+  mutate(Phenotype = "DM")
+
+# Combine the HC and DM data by participant ID (ID column)
+combined_data <- bind_rows(data_hc, data_dm)
+
+# Fit linear models for both HC and DM to get R-squared values
+lm_hc <- lm(as.formula(paste0(Gene1, " ~ ", Gene2)) , data = data_hc)
+lm_dm <- lm(as.formula(paste0(Gene1, " ~ ", Gene2)) , data = data_dm)
+
+# Calculate the R-squared values for both models
+rsq_hc <- summary(lm_hc)$r.squared
+rsq_dm <- summary(lm_dm)$r.squared
+
+# Get the max IL12B values for positioning the R-squared text at the right end of the lines
+max_hc <- max(data_hc |> pull(any_of(Gene1)))
+max_dm <- max(data_dm |> pull(any_of(Gene1)))
+
+# Modify the phenotype labels to include the R² values
+phenotype_labels <- c(paste("HC (R² =", round(rsq_hc, 3), ")"), 
+                      paste("DM (R² =", round(rsq_dm, 3), ")"))
+
+combined_data$Phenotype <- factor(combined_data$Phenotype, levels = c("HC", "DM"))
+
+# plot
+ggplot(combined_data, aes(x = get(Gene1), y = get(Gene2), color = Phenotype)) +
+  geom_point(aes(shape = Phenotype), size = 3) +  # Data points for HC and DM
+  geom_smooth(method = "lm", se = FALSE, aes(color = Phenotype), linetype = "solid") +
+  scale_color_manual(values = c("HC" = "blue3", "DM" = "deeppink3"), labels = phenotype_labels) +  
+  labs(
+    title = paste(Gene1, "vs", Gene2),
+    x = paste0(Gene1, " \n(host gene, normalized counts)"),
+    y = paste0(Gene2, " \n(Mtb gene, normalized counts)")) +
+  theme_minimal() + 
+  theme(
+    axis.text.x = element_text(angle = 45, hjust = 1),  
+    plot.title = element_text(size = 14, hjust = 0.5),   
+    axis.title = element_text(size = 12),
+    legend.position = "right", 
+    legend.title = element_blank(),  
+    legend.text = element_text(size = 10))
+
+
+ggsave(filename = paste0("output/Boxplot_", Gene1, "_vs_", Gene2, ".svg"), height = 4, width = 7, units = "in")
+
+rm(rsq_hc, rsq_dm, lm_hc, lm_dm, data_dm, data_hc, Gene1, Gene2, max_hc, max_dm, combined_data)
+```
+
+
+##### ORA CYBB HC
+
+From the genes, which correlated significantly positively with CYBB, I am performing a pathway analysis to see to which functional categories these genes belong. 
+
+```{r}
+# For Mtb intracellular in HC macrophage. 
+
+# get significant correlations for HC macrophages CYBB 
+list_hc <- meltedcorr1_MSMD_HC |>
+  filter(Var1 == "CYBB") |> 
+  #filter(p.adj <= 0.05) #|> 
+  filter(value > 0.6)
+
+write_xlsx(list_hc, "output/CYBB_correlating_genes_HC.xlsx")
+
+# select names of correlated mtb genes 
+Mtb_CYBB_correlating_genes <- unique(as.character(list_hc$Var2))
+
+# Loading in list of DE genes and converting gene ID to locus tags only.
+gene <- HC_vs_MtbOnly_results |> 
+  filter(gene_id %in% Mtb_CYBB_correlating_genes) |> # filter for genes of interest!
+  #filter(padj < 0.05) |> 
+  left_join(gene_ids, by = "gene_id") |> 
+  pull(locus_tag)
+
+# Running pathway enrichment.
+KEGG_enrich <- enricher(gene = gene,
+                        TERM2GENE = KEGG_annot |> filter(term %in% (KEGG_desc |> filter(!str_detect(Description, "Error")) |> pull(KEGG))))
+
+KEGG_enrich_res <- KEGG_enrich@result |> 
+  select(-Description) |> 
+  left_join(KEGG_desc, by = c("ID" = "KEGG"))
+
+GO_enrich <- enricher(gene = gene,
+                      TERM2GENE = GO_annot |> 
+                        filter(term %in% (GO_desc |> 
+                        filter(!str_detect(Description, "missing") & Ontology == "BP") |> 
+                        pull(GO))))
+
+GO_enrich_res <- GO_enrich@result |> 
+  select(-Description) |> 
+  left_join(GO_desc, by = c("ID" = "GO"))
+
+
+write_xlsx(GO_enrich_res, "output/Mtb_GO_enrich_res_CYBB.xlsx")
+
+### CAMM
+CAMM_enrich <- enricher(gene = gene,
+                        TERM2GENE = CAMM_annot)
+
+CAMM_enrich_res <- CAMM_enrich@result
+
+write_xlsx(CAMM_enrich_res, "output/Mtb_CAMM_enrich_res_CYBB.xlsx")
+
+
+
+
+
+### Plotting results of each pathway enrichment (no significant pathways in GO and KEGG).
+
+# GO.  
+GO_enrich_res |> 
+  filter(p.adjust < 0.05) |> 
+  head(n = 20) |> 
+  mutate(Description = factor(Description, levels = GO_enrich_res |> filter(p.adjust < 0.05) |> head(20) |> pull(Description) |> rev())) |> 
+  ggplot(aes(x = -log10(p.adjust), y = Description, color = RichFactor * 100, size = Count)) +
+  geom_point() +
+  geom_vline(xintercept = -log10(0.05), color = "darkred", linetype = 2) +
+  labs(color = "Enriched [%]",
+       size = "Gene count",
+       title = "HC intracellular Mtb genes positively correlated with CYBB") +
+  theme_bw() +
+  scale_color_viridis_c(limits = c(0, 100)) +
+  scale_radius(limits = c(0, NA)) +
+  theme(plot.title = element_text(hjust = 0.65),
+        plot.subtitle = element_text(hjust = 0.5),
+        panel.grid.major.y = element_blank(),
+        axis.title.y = element_blank()) +
+  guides(color = guide_colorbar(order = 2),
+         size = guide_legend(order = 1))
+
+ggsave(filename = "output/DuSe_Mtb_GO_HC_CYBB_259genes.svg", height = 5, width = 7, units = "in")
+
+
+# Emaplot GO
+# Ensure that you already have the GO enrichment result from enricher
+GO_enrich_res <- enricher(gene = gene,
+                          TERM2GENE = GO_annot |> 
+                          filter(term %in% (GO_desc |> 
+                          filter(!str_detect(Description, "missing") & Ontology == "BP") |> 
+                          pull(GO))))
+
+GO_enrich_res <- enricher(
+  gene = gene,
+  TERM2GENE = GO_annot |> 
+    filter(term %in% (GO_desc |> 
+      filter(!str_detect(Description, "missing") & Ontology == "BP") |> 
+      pull(GO))),
+  TERM2NAME = GO_desc |> 
+    dplyr::select(GO, Description))
+
+# Check the object class to confirm it’s an enrichResult object
+class(GO_enrich_res)
+# -> This should return something like: [1] "enrichResult" "data.frame"/DOSE
+
+# Compute the pairwise term similarity
+ego_sim <- pairwise_termsim(GO_enrich_res)
+
+# check number of categories
+dim(ego_sim@termsim) # --> 37
+
+# Now you can plot the emaplot
+emapplot(ego_sim, showCategory = 11, color = "p.adjust") +
+  scale_color_viridis_c(option = "G", direction = 1, begin = 0.1, end = 0.9, name = "adjusted p") +
+  scale_size_continuous(name = "Gene count") +
+  labs(title = "HC intracellular Mtb genes positively correlated with CYBB")
+
+ggsave(filename = "output/DuSe_EMAplot_HC_Mtb_CYBB.svg", height = 4, width = 6, units = "in")
+
+
+# KEGG.  
+KEGG_enrich_res |> 
+  filter(p.adjust < 0.05) |> 
+  head(n = 20) |> 
+  mutate(Description = factor(Description, levels = KEGG_enrich_res |> filter(p.adjust < 0.05) |> head(20) |> pull(Description) |> rev())) |> 
+  ggplot(aes(x = -log10(p.adjust), y = Description, color = RichFactor * 100, size = Count)) +
+  geom_point() +
+  geom_vline(xintercept = -log10(0.05), color = "darkred", linetype = 2) +
+  labs(color = "Enriched [%]",
+       size = "Gene count",
+       title = "Mtb: intracellular HC vs Mtb only \nCYBB positively correlated genes (KEGG database)",
+       subtitle = "") +
+  theme_bw() +
+  scale_color_viridis_c(limits = c(0, 100)) +
+  scale_radius(limits = c(0, NA)) +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5),
+        panel.grid.major.y = element_blank(),
+        axis.title.y = element_blank()) +
+  guides(color = guide_colorbar(order = 2),
+         size = guide_legend(order = 1))
+
+ggsave(filename = "output/DuSe_Mtb_KEGG_HC_CYBB.svg", height = 4, width = 5, units = "in")
+
+# CAMM. 
+CAMM_enrich_res |> 
+  filter(p.adjust < 0.05) |> 
+  head(n = 20) |> 
+  mutate(Description = factor(Description, levels = CAMM_enrich_res |> filter(p.adjust < 0.05) |> head(20) |> pull(Description) |> rev())) |> 
+  ggplot(aes(x = -log10(p.adjust), y = Description, color = RichFactor * 100, size = Count)) +
+  geom_point() +
+  geom_vline(xintercept = -log10(0.05), color = "darkred", linetype = 2) +
+  labs(color = "Enriched [%]",
+       size = "Gene count",
+       title = "Mtb: intracellular HC vs Mtb only \nCYBB 102 significantly positively correlated Mtb genes",
+       subtitle = "") +
+  theme_bw() +
+  scale_color_viridis_c(limits = c(0, 100)) +
+  scale_radius(limits = c(0, NA)) +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5),
+        panel.grid.major.y = element_blank(),
+        axis.title.y = element_blank()) +
+  guides(color = guide_colorbar(order = 2),
+         size = guide_legend(order = 1))
+
+ggsave(filename = "output/DuSe_Mtb_CAMM_HC_CYBB.svg", height = 4, width = 6, units = "in")
+
+rm(CAMM_enrich_res, KEGG_enrich_res, GO_enrich_res,  CAMM_enrich, GO_enrich, KEGG_enrich)
+```
+
+# . 
+
+#> WGCNA 
+
+! REVISED: ALL HOST GENES ARE USED INSTEAD OF ONLY significant DEGs. 
+
+
+- The R-package WGCNA constructs networks where nodes represent genes and edges represent the strength of the co-expression relationship between genes, quantified by a correlation measure.
+- WGCNA uses weighted edges that reflect the strength of the correlation.
+- Dynamic Tree Cut: WGCNA identifies modules (clusters of genes) using a dynamic tree-cutting algorithm, which can detect modules of varying sizes and shapes.
+- In WGCNA, the correlation between gene expression profiles is raised to a power to emphasize strong correlations and reduce the influence of weak correlations. The power used is referred to as the soft-thresholding power. The soft-thresholding power is chosen to approximate a scale-free topology, using a criterion to achieve a high scale-free topology fit index.
+- The first principal component of each module (module eigengene) is calculated, which serves as a representative measure of the module’s expression profile. Module eigengenes can be correlated with external traits or phenotypic data to identify modules associated with specific biological conditions or experimental factors. WGCNA identifies hub genes within modules based on their connectivity (centrality) in the network, which are often key regulators or important functional genes.
+- The TOM (Topological Overlap Matrix) reflects not only whether two genes are directly connected but also whether they are part of the same network neighborhood. Genes that share many neighbours (even if they are not directly connected) will have a high TOM value. The TOM is used to perform hierarchical clustering of genes. By using TOM instead of simple correlation, the clustering algorithm can better identify modules (groups of co-expressed genes) that reflect the underlying network structure. Module Detection: Once the TOM-based hierarchical clustering is performed, dynamic tree cutting techniques can be used to identify modules. 
+
+Summary of steps: 
+- Data Preparation: Subset and reshape the data.
+- Outlier Detection: Identify and visualize outliers.
+- Soft-Thresholding Power Selection: Determine the optimal power for network construction.
+- Network Construction: Create the adjacency matrix and convert it to the TOM.
+- Module Identification: Cluster genes and identify modules using dynamic tree cutting.
+- Module Merging: Merge similar modules based on eigengenes.
+- Trait Correlation: Correlate modules with external traits.
+- Hub Gene Identification: Identify key genes within each module.
+- Network Visualization: Visualize the co-expression network using igraph and ggraph.
+
+
+## HC: Host modules vs Mtb variable genes
+
+```{r}
+# For HC. 
+### Prepare genes host
+
+# Identify Sample IDs for the Condition of Interest. 
+ids <- MetadataHuman |> 
+  filter(Condition == "Infected_HC") |> 
+  rownames()
+
+# Subset the Expression Data Based on Selected Samples. 
+dds <- dds_master_human[, ids]
+
+# Normalize the Data 
+dds <- estimateSizeFactors(dds)
+
+# Extract and Filter Normalized Counts for Top Genes 
+norm_counts_host <- counts(dds, normalized = T) |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") # --> contains NO duplicate gene_id 
+
+
+# REVISED: NO FILTERING OF DEGS!
+
+# # filter for genes, which are significant DEGs (adjusted P-value 0.01!) in HC macrophages infected vs uninfected
+# Sig_genes <- hc_infected_uninfected_results 
+#   # filter(padj <= 0.05) |> # only EXTREMELY SIGNIFICANT genes 
+#   # filter(stat >= 2)  # filter only for UPREGULATED significant DEGs
+
+# Filter in WGCNA dataset only for significant DEGs as input
+# norm_counts_host_1 <- norm_counts_host %>%
+#   filter(gene_id %in% Sig_genes$gene_id) 
+
+
+
+# merge gene names
+df_host <- norm_counts_host |> 
+  left_join(gene_annotation_human, by = "gene_id") |> 
+  mutate(gene = case_when(
+    !is.na(gene_name) & gene_name != "" ~ gene_name, TRUE ~ gene_id)) |> # if no gene name, take gene id 
+  select(gene, everything(), -gene_name, -gene_id, -entrezid, -gene_biotype) |> 
+  rowwise() |> 
+  filter(sum(c_across(HC02_2:HC18_2) > 12) >= 6) |> # Keep genes with count > xxx in at least xxx samples
+  ungroup()
+
+
+# there are duplicates induced by merging gene names... 
+duplicates_gene <- df_host |>
+  group_by(gene) |>
+  summarise(count = n()) |>
+  filter(count > 1)
+
+print(duplicates_gene)
+
+## remove all gene names with duplicates 
+# Find genes that appear exactly once
+unique_genes <- df_host |>
+  count(gene) |>
+  filter(n == 1) |>
+  pull(gene)
+
+# Filter df_host to keep only unique genes
+df_host_unique <- df_host |>
+  filter(gene %in% unique_genes)
+
+HC_inf_norm_counts <- df_host_unique # just for later analysis 
+
+
+
+# Reshape Data 
+transposed_host_counts <- df_host_unique |> 
+  pivot_longer(!gene, names_to = "ID", values_to = "counts")
+
+# clean metadata
+Meta <- MetadataHuman |> 
+  rownames_to_column(var = "ID") |> 
+  filter(Condition == "Infected_HC") |> 
+  select(ID, Infection, Phenotype, Age, Sex, `BMI_(kg/m2)`, `Neutrophils_(%)`)
+
+# merge metadata to normalized count table
+df_final <- transposed_host_counts |> 
+  left_join(Meta, by = "ID")
+
+```
+
+HC: Select and merge top most variable intracellular Mtb genes to the host count table
+
+```{r}
+## Mtb genes (Intracellular HC).
+
+# Filter Sample IDs for the Condition of Interest. 
+ids <- MetadataMtb |> 
+  filter(Condition == "Intracellular_HC") |> 
+  rownames()
+
+# Subset Expression Data for Selected Samples. 
+dds_mtb <- dds_master_mtb[, ids]
+
+# Normalize data. 
+dds_mtb <- estimateSizeFactors(dds_mtb)
+
+
+# Extract and Filter Normalized Counts for Top Genes. 
+norm_counts_mtb <- counts(dds_mtb, normalized = T) |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  filter(gene_id %in% Top_Var_Mtb$gene_id) # select top variable Mtb genes across all infected samples as defined above ("Variable Mtb genes") 
+
+# Reshape Data. 
+transposed_mtb_counts <- norm_counts_mtb |> 
+  pivot_longer(!gene_id, names_to = "ID", values_to = "counts") |> 
+  pivot_wider(names_from = gene_id, values_from = counts) #|> 
+  #column_to_rownames("ID")
+
+
+### Combine Host and Mtb Expression Counts. : use df_final
+
+# transpose df_final to a wide format again
+df_final_wide <- df_final |> 
+  pivot_wider(names_from = gene, values_from = counts)
+
+# merge
+df_wide <- df_final_wide |>
+  left_join(transposed_mtb_counts, by = "ID") |> 
+  mutate(across(4:16752, as.numeric)) |> # make metadata, host gene counts, and Mtb counts numeric
+  select(-Phenotype, -Infection)
+
+rm(df_final_wide, transposed_mtb_counts, norm_counts_mtb, ids, dds_mtb)
+```
+
+HC (macros inf): Hierarchical clustering of samples, network topology analysis, and plotting the soft-thresholding results.  
+
+```{r}
+########## WGCNA
+
+# check for the presence of outliers in both gene data and samples
+Co1 <- df_wide %>% 
+  as_tibble() %>% 
+  column_to_rownames(var = 'ID')
+
+Co2 <- select(Co1, 5:16745) # select HOST gene counts used for network analysis df_host_unique gene number minus 4 # or Co1 minus 500 Mtb genes minus 4 metadata columns 
+
+Co2_HC_macros_inf <- Co2 # just for later re-clustering
+df  <- goodSamplesGenes(Co2)
+#df$goodGenes
+df$allOK           # TRUE; thus no outlier found 
+
+# checking outliers with hierarchical clustering
+hierarchical <- hclust(dist(Co2), method = "average")
+
+png(file = file.path(path1, "output/Network_hierarchy.png"), width = 20, height = 6, res = 300, units = "in")
+plot(hierarchical)
+dev.off()
+
+
+# Choose a set of soft-thresholding powers
+powers = c(1:10, 7.8, 8.5, 9.2, 9.4, 9.6, 9.8, seq(from = 11, to = 30, by = 2))
+
+# Call the network topology analysis function
+sft <- pickSoftThreshold(Co2, powerVector = powers, verbose = 0, networkType = "signed")
+sft.data <- sft$fitIndices
+
+a1 <- sft.data |> 
+  ggplot(aes(x = Power, y = SFT.R.sq, label = Power)) +
+  geom_point() +
+  geom_text(nudge_y = 0.1) +
+  geom_hline(yintercept = 0.8, color = "red") +
+  labs(x = "Power", y = "Scale free topology model fit, signed R^2") +
+  theme_bw()
+
+a2 <- sft.data |> 
+  ggplot(aes(x = Power, y = mean.k., label = Power)) +
+  geom_point() +
+  geom_text(nudge_y = 0.1) +
+  labs(x = "Power", y = "Mean connectivity") +
+  theme_bw()
+
+dev.off()
+
+# Combine plots
+X <- grid.arrange(a1, a2, nrow = 2)
+X
+
+ggsave(filename = "output/WGCNA_HC_inf_power_threshold.svg", plot = X, height = 10, width = 11, units = "in")
+
+rm(a1, a2, X, df)
+```
+
+HC (macros inf): Define power threshold and generate clustering modules
+
+```{r}
+# based on the plot select the power closets to the red line with the lowest mean connectivity
+adjacencyMat <- adjacency(Co2, power = 8, type = "signed")    # construct the co-expression network 
+
+TOM <- TOMsimilarity(adjacencyMat, TOMType = "signed");         # Turn adjacency into topological overlap
+dissTOM = 1 - TOM
+geneTree = flashClust(as.dist(dissTOM), method = "average");   # Call the hierarchical clustering function
+plot(geneTree, xlab = "", sub = "", main = "Gene clustering on TOM-based dissimilarity", labels = FALSE, hang = 0.04)
+
+minModuleSize = 40     # We like large modules, so we set the minimum module size relatively high.
+
+# Module identification using dynamic tree cut. Tree is cut at different "heights".  
+# The lowest merge happened at dissimilarity height 0.001 (very similar),
+# The highest (final) merge happened at dissimilarity 0.995 (very different).
+dynamicMods = cutreeDynamic(dendro = geneTree, distM = dissTOM, deepSplit = 4, pamRespectsDendro = FALSE, minClusterSize = minModuleSize) 
+#table(dynamicMods)
+dynamicColors = labels2colors(dynamicMods)    # Convert numeric lables into colors
+table(dynamicColors)
+
+# Plot the dendrogram and colors underneath. 
+png(file = file.path(path1, "output/DynamicTree.png"), width = 8, height = 6, res = 300, units = "in")
+plotDendroAndColors(geneTree, dynamicColors, "Dynamic Tree Cut", dendroLabels = FALSE, hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05, main = "Protein dendrogram and module colors")
+dev.off()
+
+# Calculate eigengenes
+MEList = moduleEigengenes(Co2, colors = dynamicColors)
+MEs = MEList$eigengenes
+# Calculate dissimilarity of module eigengenes
+MEDiss = 1-cor(MEs);
+# Cluster module eigengenes
+METree = flashClust(as.dist(MEDiss), method = "average");
+# Plot the result
+pdf("output/ModulesClustering2_HC_inf.pdf",width=7,height=6)
+plot(METree, main = "Clustering of module eigengenes",
+     xlab = "", sub = "")
+MEDissThres = 0.25
+# Plot the cut line into the dendrogram
+abline(h = MEDissThres, col = "red")
+# Call an automatic merging function
+merge = mergeCloseModules(Co2, dynamicColors, cutHeight = MEDissThres, verbose = 0)
+# The merged module colors
+mergedColors = merge$colors;
+# Eigengenes of the new merged modules:
+mergedMEs = merge$newMEs
+
+MEList = moduleEigengenes(Co2, colors = mergedColors)
+MEs = MEList$eigengenes
+
+
+# ADDED: calculate the correlation of genes with the module eigengene
+geneModuleMembershipHC = signedKME(Co2, MEs)
+
+
+# Calculate dissimilarity of module eigengenes
+MEDiss = 1-cor(MEs);
+# Cluster module eigengenes
+METree = flashClust(as.dist(MEDiss), method = "average");
+# Plot the result
+plot(METree, main = "Clustering of module eigengenes",
+     xlab = "", sub = "")
+sizeGrWindow(12, 9)
+plotDendroAndColors(geneTree, cbind(dynamicColors, mergedColors),
+                    c("Dynamic Tree Cut", "Merged dynamic"),
+                    dendroLabels = FALSE, hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05)#no merging was done as the height of each module eigengenes is higher than 0.25
+dev.off()
+
+# Rename to moduleColors
+moduleColors = mergedColors
+# Construct numerical labels corresponding to the colors
+colorOrder = c("grey", standardColors(50));
+moduleLabels = match(moduleColors, colorOrder)-1
+MEs = mergedMEs
+
+# save final eigengenes 
+Eigengenes_HC_macros_infected <- MEs
+
+rm(adjacencyMat, TOM)
+```
+
+HC (macros inf): Heatmap of modules and metadata 
+
+```{r}
+# Make a correlation between the modules and the traits of interest
+nSamples <- nrow(Co1)
+
+# Select columns (metadata or other genes) that you want the modules to correlate with
+traits <- select(Co1,1, 16750:17249) # in this case AGE and 500 mtb genes 
+
+module.trait.corr <- cor(MEs, traits, use = 'p' )
+module.trait.corr.pvalue <- corPvalueStudent(module.trait.corr, nSamples)
+
+# Make heatmap
+heatmap.data <- merge(MEs, traits, by = 'row.names')
+colnames(heatmap.data)
+
+
+## Heatmap
+# see how modules correlate with each other 
+corr_mat <- cor(heatmap.data[, c(2:48)])
+P1 <- pheatmap(corr_mat)
+P1
+ggsave(filename = "output/WGCNA_HC_inf_Heatmap_Clusters.svg", plot = P1, height = 10, width = 11, units = "in")
+
+# How do modules correlate with metadata? 
+metadata <- heatmap.data[, 49:549]
+modules <- heatmap.data[, 2:48]
+
+corr_mat <- cor(metadata, modules, use = "pairwise.complete.obs")
+svg(filename = "output/WGCNA_HC_inf_Heatmap_Metadata.svg", height = 10, width = 13)  # dimensions in inches
+corrplot(corr_mat, method = "color", type = "full", tl.col = "black", tl.srt = 45)
+dev.off()
+
+P2 <- pheatmap(corr_mat, 
+         color = colorRampPalette(c("blue", "white", "red"))(50),
+         cluster_rows = FALSE,   # don't cluster metadata rows (optional)
+         cluster_cols = TRUE,    # cluster modules columns if you want
+         main = "Infected HC macrophages: modules vs metadata")
+P2
+ggsave(filename = "output/WGCNA_HC_inf_Pheatmap_Metadata.svg", , plot = P2, height = 20, width = 15, units = "in")
+
+rm(P2, metadata, modules, corr_mat, P1, traits, nSamples)
+```
+
+HC (macros inf): Create network correlations (for cytoscape) 
+
+```{r}
+# 6. Parts of script from Ajie to export proteins and their correlation for cytoscape
+# Rename to moduleColors
+moduleColors = mergedColors
+# Construct numerical labels corresponding to the colors
+colorOrder = c("grey", standardColors(50));
+moduleLabels = match(moduleColors, colorOrder)-1
+MEs = mergedMEs
+
+# Define numbers of genes and samples
+nGenes = ncol(Co2);
+nSamples = nrow(Co2);
+# Recalculate MEs with color labels
+MEs0 = moduleEigengenes(Co2, moduleColors)$eigengenes
+MEs = orderMEs(MEs0)
+
+
+moduleTraitCor = cor(MEs, Co1, use = "p");
+moduleTraitPvalue = corPvalueStudent(moduleTraitCor, nSamples);
+#pdf(file=paste0(resultsDirectory,"ModuleTraits.pdf"),width=3.5,height=5)
+# Will display correlations and their p-values
+textMatrix = paste(signif(moduleTraitCor, 2), "\n(",
+                   signif(moduleTraitPvalue, 1), ")", sep = "");
+dim(textMatrix) = dim(moduleTraitCor)
+par(mar = c(6, 8.5, 3, 3));
+
+
+## determine which proteins are in each module? 
+yada <- tibble(protein = colnames(Co2), moduleColors)
+# --> gives list of genes and which cluster they belong to!
+
+Modules_HC_macros_infected <- yada
+write_xlsx(yada,"output/CorrelationNetworkModuleColor_HC_inf.xlsx")
+
+
+
+## NOT POSSIBLE MEMORY LIMIT REACHED !!!
+
+
+# preparing data for visualisation 
+# thr = 0.9 # choose high power, because otherwise dataset is too big : usually 0.55 is used 
+# adjacencyMat <- adjacency(Co2, power = 1, type = "signed hybrid");
+# 
+# m = lower.tri(adjacencyMat,diag = FALSE)
+# m = melt(m)
+# net = melt(adjacencyMat)
+# net = net[which(m$value == TRUE),] # gives ERROR when gene input is higher than 13000 genes...
+# 
+# names(net) = c("Protein1","Protein2","Correlation")
+# net = net[which(net$Correlation >= thr),]
+# 
+# # i removed the ., from ajies original script - just a grammar coding note... 
+# net <- net|> 
+#   left_join(yada, by = c("Protein1" = "protein")) |> 
+#   dplyr::rename(moduleColors1=moduleColors) |>
+#   left_join(yada, by=c("Protein2" = "protein")) |>
+#   dplyr::rename(moduleColors2=moduleColors)
+# 
+# #write_xlsx(net, "output/CorrelationNetworkModule_HC_inf.xlsx")
+# # net itself is too big to store, so I filter only for very strong correlations:
+# thr <- 0.8
+# net_small <- subset(net, Correlation >= thr)
+# #nrow(net_small)
+# write_xlsx(net_small, "output/CorrelationNetworkModule_HC_inf.xlsx")
+# 
+# dev.off()
+# 
+# table(Modules_HC_macros_infected$moduleColors)
+```
+
+HC (macros inf): Visualize network 
+
+NOT POSSIBLE, BECAUSE OF HIGH NUMBER OF HOST GENES --> JUMP TO NEXT SECTION
+
+```{r}
+
+###  NOT POSSIBLE MEMEORY LIMIT REACHED AND NET COULD NOT BE GENERATED !!!
+
+# ### Visualize network 
+# # Create an edge list from the dataframe
+# edges <- net |> 
+#   select(Protein1, Protein2, Correlation)
+# 
+# # Create a graph from the edge list
+# g <- graph_from_data_frame(d = edges, directed = FALSE)
+# 
+# # Add module as vertex attributes ---> takes forever with 12000 genes - reduce! 
+# # V(g)$module <- ifelse(V(g)$name %in% net$Protein1, 
+# #                       net$moduleColors1[match(V(g)$name, net$Protein1)],
+# #                       net$moduleColors2[match(V(g)$name, net$Protein2)])
+# 
+# # faster color matching:
+# # Precompute the module colors for Protein1 and Protein2
+# module_colors1 <- setNames(net$moduleColors1, net$Protein1)
+# module_colors2 <- setNames(net$moduleColors2, net$Protein2)
+# 
+# # Assign the module colors to the vertices
+# V(g)$module <- ifelse(V(g)$name %in% names(module_colors1), 
+#                       module_colors1[V(g)$name], 
+#                       module_colors2[V(g)$name])
+# 
+# 
+# ### Plot 
+# # Edge weights = correlation strength
+# E(g)$weight <- abs(E(g)$Correlation)
+# 
+# # Edge widths and colors
+# edge_w <- pmax(E(g)$weight * 0.5, 0.05)
+# edge_col <- rgb(0.7, 0.7, 0.7, 0.25)
+# 
+# # Layout with weighted FR
+# set.seed(42)
+# layout <- layout_with_fr(g, weights = E(g)$weight, niter = 1000)
+# 
+# # PNG output
+# png(file = file.path(path1, "output/WGCNA_Network_HC_inf.png"), width = 6, height = 6, res = 300, units = "in")
+# plot(g,
+#   layout = layout,
+#   vertex.color = V(g)$module,
+#   vertex.size = 3,
+#   vertex.frame.color = "black",
+#   vertex.frame.width = 0.2,
+#   vertex.label.cex = 0.3,
+#   vertex.label.color = "black",
+#   edge.color = edge_col,
+#   edge.width = edge_w,
+#   main = NA)
+# title("HC macrophages infected: gene co-expression network", cex.main = 0.7)
+# dev.off()
+# 
+# 
+# # Convert module to factor to control legend order
+# table(net$moduleColors1)
+# 
+# # Convert module to factor
+# V(g)$module <- factor(V(g)$module)
+# 
+# # Create a tidygraph object from the igraph object
+# tg <- as_tbl_graph(g)
+# 
+# # Make sure edge attribute is available in tidygraph
+# tg <- tg %>% activate(edges) %>% mutate(Correlation = as.numeric(Correlation))
+# 
+# 
+# custom_colors <- c(
+#   "brown4"           = "brown4",
+#   "cyan"             = "cyan",
+#   "darkgrey"         = "grey30",
+#   "darkmagenta"      = "darkmagenta",
+#   "darkolivegreen"   = "green4",
+#   "darkorange"       = "darkorange2",
+#   "darkturquoise"    = "darkturquoise",
+#   "floralwhite"      = "floralwhite",
+#   "greenyellow"      = "yellow2",
+#   "ivory"            = "ivory",
+#   "lightcyan1"       = "lightblue",
+#   "lightgreen"       = "green2",
+#   "lightsteelblue1"  = "blue",
+#   "paleturquoise"    = "paleturquoise",
+#   "plum1"            = "deeppink3",
+#   "royalblue"        = "blue4",
+#   "salmon"           = "red3",
+#   "skyblue"          = "skyblue",
+#   "skyblue3"         = "skyblue4"
+# )
+# 
+# 
+# 
+# library(ggforce)
+# library(ggtext)
+# 
+# # plot ONLY NODES because of high memory use otherwise...
+# P4 <- ggraph(tg, layout = "fr") +
+#   geom_node_point(aes(color = module), size = 2) +
+#   scale_color_manual(values = custom_colors, name = "kME CYBB – lightgreen module: 0.77 \n \nModules") +  
+#   theme_void() +
+#   ggtitle("HC macrophages infected: gene co-expression network") +
+#   theme(plot.title = element_text(size = 14, hjust = 0.5), legend.position = "right")
+# print(P4)
+# ggsave("output/WGCNA_Co_expression_network_HC_inf.png", plot = P4, height = 8, width = 9, units = "in", dpi = 300)
+
+```
+
+
+## Mtb modules 
+
+Mtb gene modules for Mtb intracellular in HC macrophages are analysed. 
+
+```{r}
+## Mtb genes (Intracellular HC).
+
+# Select columns of interest from expression data
+expression_data <- HC_vs_MtbOnly_results |> 
+  select(gene_id, padj, matches("2$"), -starts_with("Mtb"))  # select only infected samples and filter out Mtb only samples
+  
+  
+# Filter Sample IDs for the Condition of Interest. 
+ids <- MetadataMtb |> 
+  filter(Condition == "Intracellular_HC") |> 
+  rownames()
+
+# Subset Expression Data for Selected Samples. 
+dds_mtb <- dds_master_mtb[, ids]
+
+# Normalize data. 
+dds_mtb <- estimateSizeFactors(dds_mtb)
+
+# Extract and Filter Normalized Counts for significant Genes. 
+norm_counts_mtb <- counts(dds_mtb, normalized = T) |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  filter(gene_id %in% expression_data$gene_id) # filter for all Mtb genes that were included in DEG analysis (these are not the DEGs only!)
+
+# Reshape Data. 
+transposed_MTB_counts <- norm_counts_mtb |> 
+  pivot_longer(!gene_id, names_to = "ID", values_to = "counts") 
+
+df_wide <- transposed_MTB_counts |> 
+  pivot_wider(names_from = gene_id, values_from = counts) |> 
+  mutate(across(2:3949, as.numeric))
+
+rm(expression_data, ids, norm_counts_mtb, dds_mtb)
+```
+
+Mtb (HC): Hierarchical clustering of samples, network topology analysis, and plotting the soft-thresholding results.  
+
+```{r}
+########## WGCNA
+
+# check for the presence of outliers in both gene data and samples
+Co1 <- df_wide %>% 
+  as_tibble() %>% 
+  column_to_rownames(var = 'ID')
+
+Co2 <- select(Co1, 1:3948) # select MTB gene counts used for network analysis - all 
+Co2_Mtb_intra_HC <- Co2 # just for later specific identification 
+df  <- goodSamplesGenes(Co2)
+#df$goodGenes
+df$allOK           # TRUE; thus no outlier found 
+
+# checking outliers with hierarchical clustering
+hierarchical <- hclust(dist(Co2), method = "average")
+
+png(file = file.path(path1, "output/Network_hierarchy_Mtb_intra_HC.png"), width = 20, height = 6, res = 300, units = "in")
+plot(hierarchical)
+dev.off()
+
+
+# Choose a set of soft-thresholding powers
+powers = c(1:10, 7.8, 8.5, 9.2, 9.4, 9.6, 9.8, seq(from = 11, to = 30, by = 2))
+
+# Call the network topology analysis function
+sft <- pickSoftThreshold(Co2, powerVector = powers, verbose = 0, networkType = "signed")
+sft.data <- sft$fitIndices
+
+a1 <- sft.data |> 
+  ggplot(aes(x = Power, y = SFT.R.sq, label = Power)) +
+  geom_point() +
+  geom_text(nudge_y = 0.1) +
+  geom_hline(yintercept = 0.8, color = "red") +
+  labs(x = "Power", y = "Scale free topology model fit, signed R^2") +
+  theme_bw()
+
+a2 <- sft.data |> 
+  ggplot(aes(x = Power, y = mean.k., label = Power)) +
+  geom_point() +
+  geom_text(nudge_y = 0.1) +
+  labs(x = "Power", y = "Mean connectivity") +
+  theme_bw()
+
+#dev.off()
+
+# Combine plots
+X <- grid.arrange(a1, a2, nrow = 2)
+X
+
+ggsave(filename = "output/WGCNA_Mtb_HC_inf_power_threshold.svg", plot = X, height = 10, width = 11, units = "in")
+
+rm(a1, a2, X, sft, df)
+```
+
+Mtb (HC): Define power threshold and generate clustering modules
+
+```{r}
+dev.off()
+# based on the plot select the power closets to the red line with the lowest mean connectivity
+adjacencyMat <- adjacency(Co2, power = 11, type = "signed")    # construct the co-expression network 
+
+TOM <- TOMsimilarity(adjacencyMat, TOMType = "signed");         # Turn adjacency into topological overlap
+dissTOM = 1 - TOM
+geneTree = flashClust(as.dist(dissTOM), method = "average");   # Call the hierarchical clustering function
+plot(geneTree, xlab = "", sub = "", main = "Mtb (intracellular HC): Gene clustering on TOM-based dissimilarity", labels = FALSE, hang = 0.04)
+
+minModuleSize = 15     # We like large modules, so we set the minimum module size
+
+# Module identification using dynamic tree cut. Tree is cut at different "heights".  
+# The lowest merge happened at dissimilarity height 0.001 (very similar),
+# The highest (final) merge happened at dissimilarity 0.995 (very different).
+dynamicMods = cutreeDynamic(dendro = geneTree, distM = dissTOM, deepSplit = 4, pamRespectsDendro = FALSE, minClusterSize = minModuleSize) 
+#table(dynamicMods)
+dynamicColors = labels2colors(dynamicMods)    # Convert numeric lables into colors
+table(dynamicColors)
+
+# Plot the dendrogram and colors underneath. 
+png(file = file.path(path1, "output/DynamicTree_Mtb_intracellular_HC.png"), width = 8, height = 6, res = 300, units = "in")
+plotDendroAndColors(geneTree, dynamicColors, "Mtb (intracellular HC): Dynamic Tree Cut", dendroLabels = FALSE, hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05, main = "Mtb (intracellular HC): Protein dendrogram and module colors")
+dev.off()
+
+# Calculate eigengenes
+MEList = moduleEigengenes(Co2, colors = dynamicColors)
+MEs = MEList$eigengenes
+# Calculate dissimilarity of module eigengenes
+MEDiss = 1-cor(MEs);
+# Cluster module eigengenes
+METree = flashClust(as.dist(MEDiss), method = "average");
+# Plot the result
+pdf("output/ModulesClustering2_Mtb_intra_HC.pdf",width=7,height=6)
+plot(METree, main = "Mtb (intracellular HC): Clustering of module eigengenes",
+     xlab = "", sub = "")
+MEDissThres = 0.25
+# Plot the cut line into the dendrogram
+abline(h = MEDissThres, col = "red")
+# Call an automatic merging function
+merge = mergeCloseModules(Co2, dynamicColors, cutHeight = MEDissThres, verbose = 0)
+# The merged module colors
+mergedColors = merge$colors;
+# Eigengenes of the new merged modules:
+mergedMEs = merge$newMEs
+
+MEList = moduleEigengenes(Co2, colors = mergedColors)
+MEs = MEList$eigengenes
+
+# Calculate dissimilarity of module eigengenes
+MEDiss = 1-cor(MEs);
+# Cluster module eigengenes
+METree = flashClust(as.dist(MEDiss), method = "average");
+# Plot the result
+plot(METree, main = "Mtb (intracellular HC): Clustering of module eigengenes",
+     xlab = "", sub = "")
+sizeGrWindow(12, 9)
+plotDendroAndColors(geneTree, cbind(dynamicColors, mergedColors),
+                    c("Dynamic Tree Cut", "Merged dynamic"),
+                    dendroLabels = FALSE, hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05)#no merging was done as the height of each module eigengenes is higher than 0.25
+dev.off()
+
+# Rename to moduleColors
+moduleColors = mergedColors
+# Construct numerical labels corresponding to the colors
+colorOrder = c("grey", standardColors(50));
+moduleLabels = match(moduleColors, colorOrder)-1
+MEs = mergedMEs
+
+# save final eigengenes 
+Eigengenes_Mtb_intra_HC <- MEs
+
+```
+
+Mtb (HC): Heatmap of modules with each other 
+
+```{r}
+# Make a correlation between the modules and the traits of interest
+nSamples <- nrow(Co1)
+
+# Select columns (metadata or other genes) that you want the modules to correlate with
+traits <- select(Co1, 1:3948) # in this case all mtb genes and no metadata
+
+module.trait.corr <- cor(MEs, traits, use = 'p' )
+module.trait.corr.pvalue <- corPvalueStudent(module.trait.corr, nSamples)
+
+# Make heatmap
+heatmap.data <- merge(MEs, traits, by = 'row.names')
+colnames(heatmap.data)
+
+
+## Heatmap
+# see how modules correlate with each other 
+corr_mat <- cor(heatmap.data[, c(2:36)]) # select module-columns
+P1 <- pheatmap(corr_mat)
+P1
+ggsave(filename = "output/WGCNA_Mtb_intra_HC_Heatmap_Clusters_modules.svg", plot = P1, height = 10, width = 14, units = "in")
+
+rm(nSamples, traits, P1, heatmap.data, module.trait.corr, module.trait.corr.pvalue)
+```
+
+Mtb (HC): Create network correlations (for cytoscape) 
+
+```{r}
+# 6. Parts of script from Ajie to export proteins and their correlation for cytoscape
+# Rename to moduleColors
+moduleColors = mergedColors
+# Construct numerical labels corresponding to the colors
+colorOrder = c("grey", standardColors(50));
+moduleLabels = match(moduleColors, colorOrder)-1
+MEs = mergedMEs
+
+# Define numbers of genes and samples
+nGenes = ncol(Co2);
+nSamples = nrow(Co2);
+# Recalculate MEs with color labels
+MEs0 = moduleEigengenes(Co2, moduleColors)$eigengenes
+MEs = orderMEs(MEs0)
+
+
+moduleTraitCor = cor(MEs, Co1, use = "p");
+moduleTraitPvalue = corPvalueStudent(moduleTraitCor, nSamples);
+#pdf(file=paste0(resultsDirectory,"ModuleTraits.pdf"),width=3.5,height=5)
+# Will display correlations and their p-values
+textMatrix = paste(signif(moduleTraitCor, 2), "\n(",
+                   signif(moduleTraitPvalue, 1), ")", sep = "");
+dim(textMatrix) = dim(moduleTraitCor)
+par(mar = c(6, 8.5, 3, 3));
+
+
+## determine which proteins are in each module? 
+yada <- tibble(protein = colnames(Co2), moduleColors)
+# --> gives list of genes and which cluster they belong to!
+
+Modules_Mtb_intra_HC <- yada
+write_xlsx(yada,"output/CorrelationNetworkModuleColor_YADA_Mtb_intra_HC.xlsx")
+
+
+
+# preparing data for visualisation 
+thr = 0.55 # choose high power, because otherwise dataset is too big : usually 0.55 is used 
+adjacencyMat <- adjacency(Co2, power = 1, type = "signed hybrid");
+
+m = lower.tri(adjacencyMat,diag = FALSE)
+m = melt(m)
+net = melt(adjacencyMat)
+net = net[which(m$value == TRUE),] # gives ERROR when gene input is higher than 13000 genes...
+
+names(net) = c("Protein1","Protein2","Correlation")
+net = net[which(net$Correlation >= thr),]
+
+# i removed the ., from ajies original script - just a grammar coding note... 
+net <- net|> 
+  left_join(yada, by = c("Protein1" = "protein")) |> 
+  dplyr::rename(moduleColors1=moduleColors) |>
+  left_join(yada, by=c("Protein2" = "protein")) |>
+  dplyr::rename(moduleColors2=moduleColors)
+
+write_xlsx(net, "output/CorrelationNetworkModule_Mtb_intra_HC.xlsx")
+
+dev.off()
+
+table(Modules_Mtb_intra_HC$moduleColors)
+
+```
+
+Mtb (HC): Visualize network 
+
+```{r}
+### Visualize network 
+# Create an edge list from the dataframe
+edges <- net |> 
+  select(Protein1, Protein2, Correlation)
+
+# Create a graph from the edge list
+g <- graph_from_data_frame(d = edges, directed = FALSE)
+
+# check whether g is Correlations
+edge_attr_names(g)
+
+# Precompute the module colors for Protein1 and Protein2
+module_colors1 <- setNames(net$moduleColors1, net$Protein1)
+module_colors2 <- setNames(net$moduleColors2, net$Protein2)
+
+# Assign the module colors to the vertices
+V(g)$module <- ifelse(V(g)$name %in% names(module_colors1), 
+                      module_colors1[V(g)$name], 
+                      module_colors2[V(g)$name])
+
+
+### Plot 
+# Edge weights = correlation strength
+E(g)$weight <- abs(E(g)$Correlation)
+
+# Edge widths and colors
+edge_w <- pmax(E(g)$weight * 0.5, 0.05)
+edge_col <- rgb(0.7, 0.7, 0.7, 0.25)
+
+# Layout with weighted FR
+set.seed(42)
+layout <- layout_with_fr(g, weights = E(g)$weight, niter = 1000)
+
+# PNG output
+png(file = file.path(path1, "output/WGCNA_Network_Mtb_intra_HC.png"), width = 6, height = 6, res = 300, units = "in")
+plot(g,
+  layout = layout,
+  vertex.color = V(g)$module,
+  vertex.size = 3,
+  vertex.frame.color = "black",
+  vertex.frame.width = 0.2,
+  vertex.label.cex = 0.3,
+  vertex.label.color = "black",
+  edge.color = edge_col,
+  edge.width = edge_w,
+  main = NA)
+title("Mtb (intracellular HC macrophages): gene co-expression Network", cex.main = 0.7)
+dev.off()
+
+
+# Convert module to factor to control legend order
+table(net$moduleColors1)
+
+# Convert module to factor
+V(g)$module <- factor(V(g)$module)
+
+# Create a tidygraph object from the igraph object
+tg <- as_tbl_graph(g)
+
+# Make sure edge attribute is available in tidygraph
+tg <- tg %>% activate(edges) %>% mutate(Correlation = as.numeric(Correlation))
+
+custom_colors <- c(
+  "antiquewhite4"     = "antiquewhite4",
+  "bisque4"           = "bisque4",
+  "black"             = "black",
+  "brown2"            = "brown2",
+  "brown4"            = "brown4",
+  "coral1"            = "coral1",
+  "coral2"            = "coral3",
+  "cyan"              = "cyan",
+  "darkgreen"         = "darkgreen",
+  "darkolivegreen4"   = "darkolivegreen4",
+  "darkorange2"       = "darkorange2",
+  "darkred"           = "darkred",
+  "darkseagreen4"     = "darkseagreen4",
+  "darkturquoise"     = "blue",
+  "firebrick4"        = "firebrick",
+  "floralwhite"       = "floralwhite",
+  "green"             = "green4",
+  "grey60"            = "grey60",
+  "honeydew1"         = "yellow2",
+  "indianred4"        = "indianred4",
+  "lightpink4"        = "deeppink2",
+  "lightsteelblue1"   = "lightsteelblue1",
+  "maroon"            = "maroon",
+  "mediumpurple2"     = "purple",
+  "mediumpurple3"     = "mediumpurple3",
+  "midnightblue"      = "midnightblue",
+  "navajowhite2"      = "navajowhite2",
+  "paleturquoise"     = "skyblue",
+  "pink"              = "deeppink3",
+  "plum"              = "plum",
+  "plum1"             = "plum1",
+  "plum2"             = "plum2",
+  "sienna3"           = "sienna3",
+  "turquoise"         = "turquoise3",
+  "white"             = "beige"
+)
+
+
+# plot
+P4 <- ggraph(tg, layout = "fr") +
+  # geom_edge_link(aes(width = Correlation),
+  #                color = "lightgray",
+  #                alpha = 0.25) +
+  #scale_edge_width(range = c(0.05, 0.5)) +
+  geom_node_point(aes(color = module), size = 2, stroke = 0.2) +
+  scale_color_manual(values = custom_colors) +
+  #geom_node_text(aes(label = name), vjust = 1.5, size = 1.5, repel = TRUE) +
+  theme_void() +
+  ggtitle("Mtb (intracellular HC macrophages): gene co-expression network") +
+  theme(plot.title = element_text(size = 14, hjust = 0.5), legend.position = "right")
+print(P4)
+ggsave("output/WGCNA_Co_expression_network_Mtb_intra_HC.png", plot = P4, height = 8, width = 9, units = "in", dpi = 300)
+
+```
+
+Find out in which module the lipid-related Mtb genes are
+
+```{r}
+
+# make a list of genes of interest from CYBB correlations
+
+# search for lipid genes in Mtb modules
+CYBB_genes <- read_excel("data/CYBB_correlating_genes_HC.xlsx")
+GOIs <- CYBB_genes$Var2
+
+# filter module genes based on GOIs
+Mtb_GOIs_modules <- Modules_Mtb_intra_HC |> 
+  filter(protein %in% GOIs)
+table(Mtb_GOIs_modules)
+table(Mtb_GOIs_modules$moduleColors)
+
+rm(CYBB_genes, GOIs, Mtb_GOIs_modules)
+```
+
+
+### ORA
+
+Mtb (intracellular HC): Over-representation analysis of module of interest
+
+```{r}
+# darkgrey module inclduing CYBB
+table(yada$moduleColors)
+
+# filter for module of interest
+ME_color <- yada %>% dplyr::filter(moduleColors == "turquoise")
+write_xlsx(ME_color, "output/WGCNA_genes_of_module_of_interest_Mtb_intra_HC.xlsx")
+
+# renames the first column to "Assay"
+colnames(ME_color)[1] <- "gene_id"
+
+# ORA
+
+# merge gene ids 
+MEC <- ME_color |> 
+  left_join(annotations, by = c("gene_id")) # use Mtb! gene annotations
+
+# Extract gene IDs
+all_genes <- MEC |> pull(gene_id)
+all_genes <- data.frame(all_genes)
+write_xlsx(all_genes, "output/Mtb_intra_HC_Module_of_interes_gene_list.xlsx")
+
+# Extract locus tags
+gene <- MEC |> pull(locus_tag)
+
+####
+
+# Running pathway enrichment.
+KEGG_enrich <- enricher(gene = gene,
+                        TERM2GENE = KEGG_annot |> filter(term %in% (KEGG_desc |> filter(!str_detect(Description, "Error")) |> pull(KEGG))))
+
+KEGG_enrich_res <- KEGG_enrich@result |> 
+  select(-Description) |> 
+  left_join(KEGG_desc, by = c("ID" = "KEGG"))
+
+GO_enrich <- enricher(gene = gene,
+                      TERM2GENE = GO_annot |> 
+                        filter(term %in% (GO_desc |> 
+                        filter(!str_detect(Description, "missing") & Ontology == "BP") |> 
+                        pull(GO))))
+
+GO_enrich_res <- GO_enrich@result |> 
+  select(-Description) |> 
+  left_join(GO_desc, by = c("ID" = "GO"))
+
+
+write_xlsx(GO_enrich_res, "output/GO_enrich_res_Mtb_intra_HC_Module_of_interest.xlsx")
+
+### CAMM
+CAMM_enrich <- enricher(gene = gene,
+                        TERM2GENE = CAMM_annot)
+
+CAMM_enrich_res <- CAMM_enrich@result
+
+write_xlsx(CAMM_enrich_res, "output/CAMM_enrich_res_Mtb_intra_HC_Module_of_interest.xlsx")
+
+
+
+
+### Plotting results of each pathway enrichment (no significant pathways in GO and KEGG).
+
+# GO.  
+GO_enrich_res |> 
+  #filter(p.adjust < 0.05) |> 
+  head(n = 20) |> 
+  mutate(Description = factor(Description, levels = GO_enrich_res |> 
+                                #filter(p.adjust < 0.05) |> 
+                                head(20) |> pull(Description) |> rev())) |> 
+  ggplot(aes(x = -log10(p.adjust), y = Description, color = RichFactor * 100, size = Count)) +
+  geom_point() +
+  geom_vline(xintercept = -log10(0.05), color = "darkred", linetype = 2) +
+  labs(color = "Enriched [%]",
+       size = "Gene count",
+       title = "Mtb (intracellular HC): turquoise module",
+       subtitle = "") +
+  theme_bw() +
+  scale_color_viridis_c(limits = c(0, 100)) +
+  scale_radius(limits = c(0, NA)) +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5),
+        panel.grid.major.y = element_blank(),
+        axis.title.y = element_blank()) +
+  guides(color = guide_colorbar(order = 2),
+         size = guide_legend(order = 1))
+
+ggsave(filename = "output/DuSe_Mtb_intra_HC_Module_of_interest_GO-enrich.svg", height = 5, width = 8, units = "in")
+
+
+# KEGG.  
+KEGG_enrich_res |> 
+  #filter(p.adjust < 0.05) |> 
+  head(n = 20) |> 
+  mutate(Description = factor(Description, levels = KEGG_enrich_res |> 
+                                #filter(p.adjust < 0.05) |> 
+                                head(20) |> pull(Description) |> rev())) |> 
+  ggplot(aes(x = -log10(p.adjust), y = Description, color = RichFactor * 100, size = Count)) +
+  geom_point() +
+  geom_vline(xintercept = -log10(0.05), color = "darkred", linetype = 2) +
+  labs(color = "Enriched [%]",
+       size = "Gene count",
+       title = "Mtb (intracellular HC): turquoise module",
+       subtitle = "") +
+  theme_bw() +
+  scale_color_viridis_c(limits = c(0, 100)) +
+  scale_radius(limits = c(0, NA)) +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5),
+        panel.grid.major.y = element_blank(),
+        axis.title.y = element_blank()) +
+  guides(color = guide_colorbar(order = 2),
+         size = guide_legend(order = 1))
+
+ggsave(filename = "output/DuSe_Mtb_intra_HC_Module_of_interest_KEGG-enrich.svg", height = 4, width = 5, units = "in")
+
+# CAMM. 
+CAMM_enrich_res |> 
+  #filter(p.adjust < 0.05) |> 
+  head(n = 20) |> 
+  mutate(Description = factor(Description, levels = CAMM_enrich_res |> 
+                                #filter(p.adjust < 0.05) |> 
+                                head(20) |> pull(Description) |> rev())) |> 
+  ggplot(aes(x = -log10(p.adjust), y = Description, color = RichFactor * 100, size = Count)) +
+  geom_point() +
+  geom_vline(xintercept = -log10(0.05), color = "darkred", linetype = 2) +
+  labs(color = "Enriched [%]",
+       size = "Gene count",
+       title = "Mtb: intracellular HC vs Mtb only \nCYBB 102 significantly positively correlated Mtb genes",
+       subtitle = "") +
+  theme_bw() +
+  scale_color_viridis_c(limits = c(0, 100)) +
+  scale_radius(limits = c(0, NA)) +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5),
+        panel.grid.major.y = element_blank(),
+        axis.title.y = element_blank()) +
+  guides(color = guide_colorbar(order = 2),
+         size = guide_legend(order = 1))
+
+ggsave(filename = "output/DuSe_Mtb_intra_HC_Module_of_interest_CAMM-enrich.svg", height = 4, width = 6, units = "in")
+
+```
+
+### Re-cluster large modules
+
+Since the turquoise Mtb module for example contains a total of 751 genes, this resembles real broad co-expressed biological programs. However, it is difficult to explore which specific functions of genes are related to the host in this way, since these genes are part of several biological pathways interconnected. To specify gene-groups, I post-hoc sub-cluster dominant WGCNA modules of interest. 
+
+
+```{r}
+# double-check turquoise size
+table(Modules_Mtb_intra_HC$moduleColors)
+
+# Extract turquoise module genes
+turq.genes <- Modules_Mtb_intra_HC |>
+  dplyr::filter(moduleColors == "turquoise") |>
+  dplyr::pull(protein)
+
+# check if it is the right size
+length(turq.genes)
+
+# subset expression matrix for turquoise genes
+Co2.turq <- Co2_Mtb_intra_HC[, turq.genes]
+
+# Rebuild network only for turquoise genes
+adj.turq <- adjacency(Co2.turq, power = 11, type = "signed")
+
+TOM.turq <- TOMsimilarity(adj.turq, TOMType = "signed")
+dissTOM.turq <- 1 - TOM.turq
+
+geneTree.turq <- flashClust(as.dist(dissTOM.turq), method = "average")
+
+#plot(geneTree.turq, main = "Turquoise module re-clustering (HC)", xlab = "", sub = "", labels = FALSE)
+
+# Dynamic tree cut (sub-modules of turquoise)
+turqMods <- cutreeDynamic(
+  dendro = geneTree.turq,
+  distM = dissTOM.turq,
+  deepSplit = 4,
+  pamRespectsDendro = FALSE,
+  minClusterSize = 10)
+
+turqColors <- labels2colors(turqMods)
+table(turqColors)
+
+# plotDendroAndColors(geneTree.turq,
+#   turqColors,
+#   "Turquoise submodules",
+#   dendroLabels = FALSE,
+#   hang = 0.03,
+#   addGuide = TRUE,
+#   guideHang = 0.05)
+
+# Rename submodules (critical step). Avoid reusing standard WGCNA color names.
+turqColors.new <- ifelse(turqColors == "grey", "grey", paste0("turquoise_", turqColors))
+table(turqColors.new)
+
+# Update Modules_Mtb_intra_HC. Replace "turquoise" with submodule labels. 
+Modules_Mtb_intra_HC_new <- Modules_Mtb_intra_HC
+Modules_Mtb_intra_HC_new$moduleColors[Modules_Mtb_intra_HC_new$protein %in% turq.genes] <- turqColors.new
+table(Modules_Mtb_intra_HC_new$moduleColors)
+
+# Recalculate eigengenes from updated modules
+moduleColors.new <- Modules_Mtb_intra_HC_new$moduleColors
+names(moduleColors.new) <- Modules_Mtb_intra_HC_new$protein
+
+MEList.new <- moduleEigengenes(Co2, colors = moduleColors.new)
+MEs.new <- orderMEs(MEList.new$eigengenes)
+
+Eigengenes_Mtb_intra_HC_new <- MEs.new
+
+
+# eigengene clustering (optional)
+MEDiss <- 1 - cor(MEs.new)
+METree <- flashClust(as.dist(MEDiss), method = "average")
+
+plot(METree, main = "Eigengene clustering after turquoise re-splitting")
+abline(h = 0.25, col = "red")
+
+table(Modules_Mtb_intra_HC_new$moduleColors)
+
+```
+
+### ORA sub-modules
+
+Find out in which sub-module the lipid-related Mtb genes are
+
+```{r}
+
+# make a list of genes of interest from CYBB correlations
+
+# search for lipid genes in Mtb modules
+CYBB_genes <- read_excel("data/CYBB_correlating_genes_HC.xlsx")
+GOIs <- CYBB_genes$Var2
+
+# filter module genes based on GOIs
+Mtb_GOIs_modules <- Modules_Mtb_intra_HC_new |> 
+  filter(protein %in% GOIs)
+table(Mtb_GOIs_modules)
+table(Mtb_GOIs_modules$moduleColors)
+
+rm(CYBB_genes, GOIs, Mtb_GOIs_modules)
+```
+
+## Host-Mtb correlation
+
+We correlate healthy macrophage modules with intracellular Mtb modules. 
+
+```{r}
+# add module colors to gene count tables 
+HC_df <- merge(
+  transposed_host_counts,
+  Modules_HC_macros_infected,
+  by.x = "gene",      # column in the first df
+  by.y = "protein",   # column in the second df
+  all.x = TRUE)
+
+Mtb_df <- merge(
+  transposed_MTB_counts,
+  Modules_Mtb_intra_HC,
+  by.x = "gene_id",      # column in the first df
+  by.y = "protein")
+
+```
+
+Correlate host-pathogen module eigengenes
+
+A module eigengene (ME) is the first principal component of all genes in that module. It captures the dominant expression pattern of the module across samples. Instead of correlating all 40k host genes with 800 Mtb genes, we now only correlate one vector per module. 
+
+```{r}
+# Align samples
+common_samples <- intersect(rownames(Eigengenes_HC_macros_infected), rownames(Eigengenes_Mtb_intra_HC_new))
+HC_MEs  <- as.matrix(Eigengenes_HC_macros_infected[common_samples, ])
+Mtb_MEs <- as.matrix(Eigengenes_Mtb_intra_HC[common_samples, ]) # original or new eigengenes after sub-clustering? 
+
+# Spearman correlations
+cor_mat <- cor(HC_MEs, Mtb_MEs, method = "spearman")
+p_mat <- rcorr(HC_MEs, Mtb_MEs, type = "spearman")$P[1:ncol(HC_MEs),
+                                                     (ncol(HC_MEs)+1):ncol(rcorr(HC_MEs, Mtb_MEs, type="spearman")$P)]
+
+# FDR adjustment
+p_mat_adj <- matrix(p.adjust(as.vector(p_mat), method = "BH"),
+                    nrow = nrow(p_mat), ncol = ncol(p_mat),
+                    dimnames = dimnames(p_mat))
+
+# Significance stars
+stars <- matrix("", nrow = nrow(p_mat_adj), ncol = ncol(p_mat_adj), dimnames = dimnames(p_mat_adj))
+stars[p_mat_adj < 0.05] <- "*"
+stars[p_mat_adj < 0.01] <- "**"
+stars[p_mat_adj < 0.001] <- "***"
+
+
+# select module of interest to plot (dont run when you want to plott all modules)
+# cor_mat <- cor_mat["MEgreen", , drop = FALSE]
+# stars <- stars["MEgreen", , drop = FALSE]
+
+# Plot heatmap
+Plot1 <- pheatmap(cor_mat,
+                  cluster_rows = TRUE, # set to true when more than one HC module
+                  cluster_cols = TRUE,
+                  display_numbers = stars,
+                  number_color = "black",
+                  color = colorRampPalette(c("blue", "white", "red"))(50),
+                  fontsize_number = 12,
+                  fontsize_row = 10,
+                  fontsize_col = 10,
+                  main = "Infected HC macrophages vs Mtb intracellular module eigengene correlations",
+                  labels_row = paste("HC", rownames(cor_mat)),  # Add 'HC' prefix to row labels
+                  labels_col = paste("Mtb", colnames(cor_mat))) # Add 'Mtb' prefix to column labels
+Plot1
+ggsave("output/HC_vs_Mtb_ModuleCorrelations_Spearman_FDR_all.png", plot = Plot1$gtable, height = 8, width = 10, dpi = 300)
+
+
+# HC lightgreen eigengene
+hc_row <- grep("^MEgreen$", rownames(cor_mat), value = TRUE)
+
+# All Mtb submodules
+mtb_cols <- colnames(cor_mat)
+
+# All Mtb turquoise submodules
+# mtb_turq_cols <- grep("^MEturquoise_", colnames(cor_mat), value = TRUE)
+
+hc_row
+mtb_cols
+
+cor_lightgreen_turq <- cor_mat[hc_row, mtb_cols, drop = FALSE]
+p_lightgreen_turq   <- p_mat[hc_row, mtb_cols, drop = FALSE]
+padj_lightgreen_turq <- p_mat_adj[hc_row, mtb_cols, drop = FALSE]
+
+HC_Mtb_lightgreen_turq_table <- tibble(
+  HC_module  = "green",
+  Mtb_module = gsub("^ME", "", colnames(cor_lightgreen_turq)),
+  Spearman_r = as.numeric(cor_lightgreen_turq),
+  P_value    = as.numeric(p_lightgreen_turq),
+  FDR        = as.numeric(padj_lightgreen_turq)
+) |>
+  mutate(
+    Significance = case_when(
+      FDR < 0.001 ~ "***",
+      FDR < 0.01  ~ "**",
+      FDR < 0.05  ~ "*",
+      TRUE        ~ ""
+    )
+  ) |>
+  arrange(desc(abs(Spearman_r)))
+
+HC_Mtb_lightgreen_turq_table
+
+
+### plot R values
+
+# Add HC prefix and Mtb prefix
+df <- HC_Mtb_lightgreen_turq_table |> 
+  mutate(
+    HC_module = paste("HC", HC_module),
+    Mtb_module = paste("Mtb", Mtb_module))
+
+# Order Mtb modules by Spearman correlation
+df <- df |> 
+  arrange(Spearman_r) |> 
+  mutate(Mtb_module = factor(Mtb_module, levels = Mtb_module))
+
+# highlight Mtb modules with most lipid/cell wall genes
+df <- df |> mutate(
+    highlight = case_when(
+      Mtb_module == "Mtb turquoise" ~ "turquoise",
+      Mtb_module == "Mtb midnightblue" ~ "midnightblue",
+      TRUE ~ NA_character_))
+
+# plot
+ggplot(df, aes(x = HC_module, y = Mtb_module, fill = Spearman_r)) +
+  geom_tile(color = "white") +
+  geom_tile(
+    data = subset(df, !is.na(highlight)),
+    aes(x = HC_module, y = Mtb_module),
+    fill = NA,
+    color = "darkgreen",
+    linewidth = 1.3) +
+  geom_text(aes(label = round(Spearman_r, 2)), color = "black") +
+  scale_fill_gradient2(
+    low = "blue", mid = "white", high = "red",
+    midpoint = 0,
+    name = "Spearman\ncoefficient") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 0),
+    axis.text.y = element_text(size = 10),
+    axis.title = element_text(size = 12),
+    plot.title = element_text(hjust = 0.5)) +
+  labs(title = "HC: module eigengene correlations",
+    x = "Infected HC macrophage \nmodule eigengene containing CYBB",
+    y = "Intracellular Mtb module eigengenes")
+
+ggsave("output/HC_vs_Mtb_ModuleCorrelations_Spearman_FDR_MEgreen.png", height = 8, width = 3.7, dpi = 300)
+
+rm()
+```
+
+#. 
+
+## DM: Host modules vs Mtb variable genes
+
+```{r}
+# For DM. 
+
+### Prepare genes host
+
+# Identify Sample IDs for the Condition of Interest. 
+ids <- MetadataHuman |> 
+  filter(Condition == "Infected_DM") |> 
+  rownames()
+
+# Subset the Expression Data Based on Selected Samples. 
+dds <- dds_master_human[, ids]
+
+# Normalize the Data 
+dds <- estimateSizeFactors(dds)
+
+# Extract and Filter Normalized Counts for Top Genes 
+norm_counts_host <- counts(dds, normalized = T) |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") # --> contains NO duplicate gene_id 
+
+
+# merge gene names
+df_host <- norm_counts_host |> 
+  left_join(gene_annotation_human, by = "gene_id") |> 
+  mutate(gene = case_when(
+    !is.na(gene_name) & gene_name != "" ~ gene_name, TRUE ~ gene_id)) |> # if no gene name, take gene id 
+  select(gene, everything(), -gene_name, -gene_id, -entrezid, -gene_biotype) |> 
+  rowwise() |> 
+  filter(sum(c_across(DM02_2:DM18_2) > 12) >= 6) |> # Keep genes with count > xxx in at least xxx samples
+  ungroup()
+
+
+# there are duplicates induced by merging gene names... 
+duplicates_gene <- df_host |>
+  group_by(gene) |>
+  summarise(count = n()) |>
+  filter(count > 1)
+
+print(duplicates_gene)
+
+## remove all gene names with duplicates 
+# Find genes that appear exactly once
+unique_genes <- df_host |>
+  count(gene) |>
+  filter(n == 1) |>
+  pull(gene)
+
+# Filter df_host to keep only unique genes
+df_host_unique <- df_host |>
+  filter(gene %in% unique_genes)
+
+DM_inf_norm_counts <- df_host_unique # just for later analysis 
+
+
+
+# Reshape Data 
+transposed_host_counts <- df_host_unique |> 
+  pivot_longer(!gene, names_to = "ID", values_to = "counts")
+
+# clean metadata
+Meta <- MetadataHuman |> 
+  rownames_to_column(var = "ID") |> 
+  filter(Condition == "Infected_DM") |> 
+  select(ID, Infection, Phenotype, Age, Sex, `BMI_(kg/m2)`, `Neutrophils_(%)`)
+
+# merge metadata to normalized count table
+df_final <- transposed_host_counts |> 
+  left_join(Meta, by = "ID")
+
+rm(Meta, df_host_unique, unique_genes, duplicates_gene)
+```
+
+ 
+DM Mtb: Select and merge top most variable intracellular Mtb genes to the host count table
+
+Select the same variable Mtb genes as those that have been used for HC macrophages (THESE ARE THE MOST VARIABLE ACROSS - ALL - INTRACELLULAR MTB SAMPLES IN HC AND DM SAMPLES). 
+
+```{r}
+## Mtb genes (Intracellular DM).
+
+# Filter Sample IDs for the Condition of Interest. 
+ids <- MetadataMtb |> 
+  filter(Condition == "Intracellular_DM") |> 
+  rownames()
+
+# Subset Expression Data for Selected Samples. 
+dds_mtb <- dds_master_mtb[, ids]
+
+# Normalize data. 
+dds_mtb <- estimateSizeFactors(dds_mtb)
+
+
+# Extract and Filter Normalized Counts for Top Genes. 
+norm_counts_mtb <- counts(dds_mtb, normalized = T) |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  filter(gene_id %in% Top_Var_Mtb$gene_id) # select top variable Mtb genes across all infected samples as defined above ("Variable Mtb genes") 
+
+# Reshape Data. 
+transposed_mtb_counts <- norm_counts_mtb |> 
+  pivot_longer(!gene_id, names_to = "ID", values_to = "counts") |> 
+  pivot_wider(names_from = gene_id, values_from = counts) #|> 
+  #column_to_rownames("ID")
+
+
+### Combine Host and Mtb Expression Counts. : use df_final
+
+# transpose df_final to a wide format again
+df_final_wide <- df_final |> 
+  pivot_wider(names_from = gene, values_from = counts)
+
+# merge
+df_wide <- df_final_wide |>
+  left_join(transposed_mtb_counts, by = "ID") |> 
+  mutate(across(4:17886, as.numeric)) |> # make metadata, host gene counts, and Mtb counts numeric
+  select(-Phenotype, -Infection)
+
+rm(df_final_wide, transposed_mtb_counts, norm_counts_mtb, ids, dds_mtb)
+```
+
+DM (macros inf): Hierarchical clustering of samples, network topology analysis, and plotting the soft-thresholding results.  
+
+```{r}
+########## WGCNA
+
+# check for the presence of outliers in both gene data and samples
+Co1 <- df_wide %>% 
+  as_tibble() %>% 
+  column_to_rownames(var = 'ID')
+
+Co2 <- select(Co1, 5:17380) # select HOST gene counts used for network analysis: Co1 gene number (4309) minus 500 mtb genes - metadata = 17380
+df  <- goodSamplesGenes(Co2)
+#df$goodGenes
+df$allOK           # TRUE; thus no outlier found 
+
+# checking outliers with hierarchical clustering
+hierarchical <- hclust(dist(Co2), method = "average")
+
+png(file = file.path(path1, "output/Network_hierarchy_DM_inf.png"), width = 20, height = 6, res = 300, units = "in")
+plot(hierarchical)
+dev.off()
+
+
+# Choose a set of soft-thresholding powers
+powers = c(1:10, 7.8, 8.5, 9.2, 9.4, 9.6, 9.8, seq(from = 11, to = 30, by = 2))
+
+# Call the network topology analysis function
+sft <- pickSoftThreshold(Co2, powerVector = powers, verbose = 0, networkType = "signed")
+sft.data <- sft$fitIndices
+
+a1 <- sft.data |> 
+  ggplot(aes(x = Power, y = SFT.R.sq, label = Power)) +
+  geom_point() +
+  geom_text(nudge_y = 0.1) +
+  geom_hline(yintercept = 0.8, color = "red") +
+  labs(x = "Power", y = "Scale free topology model fit, signed R^2") +
+  theme_bw()
+
+a2 <- sft.data |> 
+  ggplot(aes(x = Power, y = mean.k., label = Power)) +
+  geom_point() +
+  geom_text(nudge_y = 0.1) +
+  labs(x = "Power", y = "Mean connectivity") +
+  theme_bw()
+
+#dev.off()
+
+# Combine plots
+X <- grid.arrange(a1, a2, nrow = 2)
+X
+
+ggsave(filename = "output/WGCNA_DM_inf_power_threshold.svg", plot = X, height = 10, width = 11, units = "in")
+
+```
+
+DM (macros inf): Define power threshold and generate clustering modules
+
+```{r}
+# based on the plot select the power closets to the red line with the lowest mean connectivity
+adjacencyMat <- adjacency(Co2, power = 11, type = "signed")    # construct the co-expression network 
+
+TOM <- TOMsimilarity(adjacencyMat, TOMType = "signed");         # Turn adjacency into topological overlap
+dissTOM = 1 - TOM
+geneTree = flashClust(as.dist(dissTOM), method = "average");   # Call the hierarchical clustering function
+plot(geneTree, xlab = "", sub = "", main = "Gene clustering on TOM-based dissimilarity", labels = FALSE, hang = 0.04)
+
+minModuleSize = 40     # We like large modules, so we set the minimum module size relatively high.
+
+# Module identification using dynamic tree cut. Tree is cut at different "heights".  
+# The lowest merge happened at dissimilarity height 0.001 (very similar),
+# The highest (final) merge happened at dissimilarity 0.995 (very different).
+dynamicMods = cutreeDynamic(dendro = geneTree, distM = dissTOM, deepSplit = 4, pamRespectsDendro = FALSE, minClusterSize = minModuleSize) 
+#table(dynamicMods)
+dynamicColors = labels2colors(dynamicMods)    # Convert numeric lables into colors
+table(dynamicColors)
+
+# Plot the dendrogram and colors underneath. 
+png(file = file.path(path1, "output/DynamicTree_DM_inf.png"), width = 8, height = 6, res = 300, units = "in")
+plotDendroAndColors(geneTree, dynamicColors, "Dynamic Tree Cut", dendroLabels = FALSE, hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05, main = "Protein dendrogram and module colors")
+dev.off()
+
+# Calculate eigengenes
+MEList = moduleEigengenes(Co2, colors = dynamicColors)
+MEs = MEList$eigengenes
+# Calculate dissimilarity of module eigengenes
+MEDiss = 1-cor(MEs);
+# Cluster module eigengenes
+METree = flashClust(as.dist(MEDiss), method = "average");
+# Plot the result
+pdf("output/ModulesClustering2_DM_inf.pdf",width=7,height=6)
+plot(METree, main = "Clustering of module eigengenes",
+     xlab = "", sub = "")
+MEDissThres = 0.25
+# Plot the cut line into the dendrogram
+abline(h = MEDissThres, col = "red")
+# Call an automatic merging function
+merge = mergeCloseModules(Co2, dynamicColors, cutHeight = MEDissThres, verbose = 0)
+# The merged module colors
+mergedColors = merge$colors;
+# Eigengenes of the new merged modules:
+mergedMEs = merge$newMEs
+
+MEList = moduleEigengenes(Co2, colors = mergedColors)
+MEs = MEList$eigengenes
+
+
+# ADDED: calculate the correlation of genes with the module eigengene
+geneModuleMembershipDM = signedKME(Co2, MEs)
+
+
+# Calculate dissimilarity of module eigengenes
+MEDiss = 1-cor(MEs);
+# Cluster module eigengenes
+METree = flashClust(as.dist(MEDiss), method = "average");
+# Plot the result
+plot(METree, main = "Clustering of module eigengenes",
+     xlab = "", sub = "")
+sizeGrWindow(12, 9)
+plotDendroAndColors(geneTree, cbind(dynamicColors, mergedColors),
+                    c("Dynamic Tree Cut", "Merged dynamic"),
+                    dendroLabels = FALSE, hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05)#no merging was done as the height of each module eigengenes is higher than 0.25
+dev.off()
+
+# Rename to moduleColors
+moduleColors = mergedColors
+# Construct numerical labels corresponding to the colors
+colorOrder = c("grey", standardColors(50));
+moduleLabels = match(moduleColors, colorOrder)-1
+MEs = mergedMEs
+
+# save final eigengenes 
+Eigengenes_DM_macros_infected <- MEs
+
+rm(TOM)
+```
+
+DM (macros inf): Heatmap of modules and metadata 
+
+```{r}
+# Make a correlation between the modules and the traits of interest
+nSamples <- nrow(Co1)
+
+# Select columns (metadata or other genes) that you want the modules to correlate with
+traits <- select(Co1,1, 17383:17883) # in this case AGE and 500 mtb genes 
+
+module.trait.corr <- cor(MEs, traits, use = 'p' )
+module.trait.corr.pvalue <- corPvalueStudent(module.trait.corr, nSamples)
+
+# Make heatmap
+heatmap.data <- merge(MEs, traits, by = 'row.names')
+colnames(heatmap.data)
+
+dev.off()
+
+## Heatmap
+# see how modules correlate with each other 
+corr_mat <- cor(heatmap.data[, c(2:44)])
+P1 <- pheatmap(corr_mat)
+P1
+ggsave(filename = "output/WGCNA_DM_inf_Heatmap_Clusters.svg", plot = P1, height = 10, width = 11, units = "in")
+
+# How do modules correlate with metadata? 
+metadata <- heatmap.data[, 45:545]
+modules <- heatmap.data[, 2:44]
+
+corr_mat <- cor(metadata, modules, use = "pairwise.complete.obs")
+svg(filename = "output/WGCNA_DM_inf_Heatmap_Metadata.svg", height = 10, width = 13)  # dimensions in inches
+corrplot(corr_mat, method = "color", type = "full", tl.col = "black", tl.srt = 45)
+dev.off()
+
+P2 <- pheatmap(corr_mat, 
+         color = colorRampPalette(c("blue", "white", "red"))(50),
+         cluster_rows = FALSE,   # don't cluster metadata rows (optional)
+         cluster_cols = TRUE,    # cluster modules columns if you want
+         main = "Infected DM macrophages: modules vs metadata")
+P2
+ggsave(filename = "output/WGCNA_DM_inf_Pheatmap_Metadata.svg", , plot = P2, height = 20, width = 15, units = "in")
+
+rm(P1, P2, traits, nSamples, metadata, modules, module.trait.corr.pvalue, module.trait.corr)
+```
+
+DM (macros inf): Create network correlations (for cytoscape) 
+
+```{r}
+# 6. Parts of script from Ajie to export proteins and their correlation for cytoscape
+# Rename to moduleColors
+moduleColors = mergedColors
+# Construct numerical labels corresponding to the colors
+colorOrder = c("grey", standardColors(50));
+moduleLabels = match(moduleColors, colorOrder)-1
+MEs = mergedMEs
+
+# Define numbers of genes and samples
+nGenes = ncol(Co2);
+nSamples = nrow(Co2);
+# Recalculate MEs with color labels
+MEs0 = moduleEigengenes(Co2, moduleColors)$eigengenes
+MEs = orderMEs(MEs0)
+
+
+moduleTraitCor = cor(MEs, Co1, use = "p");
+moduleTraitPvalue = corPvalueStudent(moduleTraitCor, nSamples);
+#pdf(file=paste0(resultsDirectory,"ModuleTraits.pdf"),width=3.5,height=5)
+# Will display correlations and their p-values
+textMatrix = paste(signif(moduleTraitCor, 2), "\n(",
+                   signif(moduleTraitPvalue, 1), ")", sep = "");
+dim(textMatrix) = dim(moduleTraitCor)
+par(mar = c(6, 8.5, 3, 3));
+
+
+## determine which proteins are in each module? 
+yada <- tibble(protein = colnames(Co2), moduleColors)
+# --> gives list of genes and which cluster they belong to!
+
+Modules_DM_macros_infected <- yada
+write_xlsx(yada,"output/CorrelationNetworkModuleColor_DM_inf.xlsx")
+
+# 
+# # preparing data for visualisation 
+# thr = 0.6 # choose high power, because otherwise dataset is too big : usually 0.55 is used 
+# adjacencyMat <- adjacency(Co2, power = 1, type = "signed hybrid");
+# 
+# m = lower.tri(adjacencyMat,diag = FALSE)
+# m = melt(m)
+# net = melt(adjacencyMat)
+# net = net[which(m$value == TRUE),] # gives ERROR when gene input is higher than 13000 genes...
+# 
+# names(net) = c("Protein1","Protein2","Correlation")
+# net = net[which(net$Correlation >= thr),]
+# 
+# # i removed the ., from ajies original script - just a grammar coding note... 
+# net <- net|> 
+#   left_join(yada, by = c("Protein1" = "protein")) |> 
+#   dplyr::rename(moduleColors1=moduleColors) |>
+#   left_join(yada, by=c("Protein2" = "protein")) |>
+#   dplyr::rename(moduleColors2=moduleColors)
+# 
+# #write_xlsx(net, "output/CorrelationNetworkModule_HC_inf.xlsx")
+# # net itself is too big to store, so I filter only for very strong correlations:
+# thr <- 0.8
+# net_small <- subset(net, Correlation >= thr)
+# #nrow(net_small)
+# write_xlsx(net_small, "output/CorrelationNetworkModule_SMALL_DM_inf.xlsx")
+# 
+# dev.off()
+
+table(Modules_DM_macros_infected$moduleColors)
+```
+
+<!-- DM (macros inf): Visualize network  -->
+
+<!-- ```{r} -->
+<!-- ### Visualize network  -->
+<!-- # Create an edge list from the dataframe -->
+<!-- edges <- net |>  -->
+<!--   select(Protein1, Protein2, Correlation) -->
+
+<!-- # Create a graph from the edge list -->
+<!-- g <- graph_from_data_frame(d = edges, directed = FALSE) -->
+
+<!-- # check whether g is Correlations -->
+<!-- edge_attr_names(g) -->
+
+<!-- # Precompute the module colors for Protein1 and Protein2 -->
+<!-- module_colors1 <- setNames(net$moduleColors1, net$Protein1) -->
+<!-- module_colors2 <- setNames(net$moduleColors2, net$Protein2) -->
+
+<!-- # Assign the module colors to the vertices -->
+<!-- V(g)$module <- ifelse(V(g)$name %in% names(module_colors1),  -->
+<!--                       module_colors1[V(g)$name],  -->
+<!--                       module_colors2[V(g)$name]) -->
+
+
+<!-- ### Plot  -->
+<!-- # Edge weights = correlation strength -->
+<!-- E(g)$weight <- abs(E(g)$Correlation) -->
+
+<!-- # Edge widths and colors -->
+<!-- edge_w <- pmax(E(g)$weight * 0.5, 0.05) -->
+<!-- edge_col <- rgb(0.7, 0.7, 0.7, 0.25) -->
+
+<!-- # Layout with weighted FR -->
+<!-- set.seed(42) -->
+<!-- layout <- layout_with_fr(g, weights = E(g)$weight, niter = 1000) -->
+
+<!-- # PNG output -->
+<!-- png(file = file.path(path1, "output/WGCNA_Network_DM_inf.png"), width = 6, height = 6, res = 300, units = "in") -->
+<!-- plot(g, -->
+<!--   layout = layout, -->
+<!--   vertex.color = V(g)$module, -->
+<!--   vertex.size = 3, -->
+<!--   vertex.frame.color = "black", -->
+<!--   vertex.frame.width = 0.2, -->
+<!--   vertex.label.cex = 0.3, -->
+<!--   vertex.label.color = "black", -->
+<!--   edge.color = edge_col, -->
+<!--   edge.width = edge_w, -->
+<!--   main = NA) -->
+<!-- title("DM macrophages infected: gene co-expression network", cex.main = 0.7) -->
+<!-- dev.off() -->
+
+
+<!-- # Convert module to factor to control legend order -->
+<!-- table(net$moduleColors1) -->
+
+<!-- # Convert module to factor -->
+<!-- V(g)$module <- factor(V(g)$module) -->
+
+<!-- # Create a tidygraph object from the igraph object -->
+<!-- tg <- as_tbl_graph(g) -->
+
+<!-- # Make sure edge attribute is available in tidygraph -->
+<!-- tg <- tg %>% activate(edges) %>% mutate(Correlation = as.numeric(Correlation)) -->
+
+<!-- # plot ONLY NODES because of high memory use otherwise... -->
+<!-- P4 <- ggraph(tg, layout = "fr") + -->
+<!--   geom_node_point(aes(color = module), size = 2) + -->
+<!--   theme_void() + -->
+<!--   ggtitle("DM macrophages infected: gene co-expression network") + -->
+<!--   theme(plot.title = element_text(size = 14, hjust = 0.5), -->
+<!--         legend.position = "right") -->
+<!-- print(P4) -->
+<!-- ggsave("output/WGCNA_Co_expression_network_DM_inf.png", plot = P4, height = 8, width = 9, units = "in", dpi = 300) -->
+
+<!-- ``` -->
+
+### Mtb modules 
+
+Mtb gene modules for Mtb intracellular in DM macrophages are analysed. 
+
+```{r}
+## Mtb genes (Intracellular DM).
+
+# Select columns of interest from expression data
+expression_data <- DM_vs_MtbOnly_results |> 
+  select(gene_id, padj, matches("2$"), -starts_with("Mtb"))  # select only infected samples and filter out Mtb only samples
+  
+  
+# Filter Sample IDs for the Condition of Interest. 
+ids <- MetadataMtb |> 
+  filter(Condition == "Intracellular_DM") |> 
+  rownames()
+
+# Subset Expression Data for Selected Samples. 
+dds_mtb <- dds_master_mtb[, ids]
+
+# Normalize data. 
+dds_mtb <- estimateSizeFactors(dds_mtb)
+
+# Extract and Filter Normalized Counts for significant Genes. 
+norm_counts_mtb <- counts(dds_mtb, normalized = T) |> 
+  as.data.frame() |> 
+  rownames_to_column("gene_id") |> 
+  filter(gene_id %in% expression_data$gene_id) # filter for all Mtb genes that were included in DEG analysis (these are not the DEGs only!)
+
+# Reshape Data. 
+transposed_MTB_counts <- norm_counts_mtb |> 
+  pivot_longer(!gene_id, names_to = "ID", values_to = "counts") 
+
+df_wide <- transposed_MTB_counts |> 
+  pivot_wider(names_from = gene_id, values_from = counts) |> 
+  mutate(across(2:3951, as.numeric))
+
+rm(expression_data, ids, norm_counts_mtb, dds_mtb)
+```
+
+Mtb (DM): Hierarchical clustering of samples, network topology analysis, and plotting the soft-thresholding results.  
+
+```{r}
+########## WGCNA
+
+# check for the presence of outliers in both gene data and samples
+Co1 <- df_wide %>% 
+  as_tibble() %>% 
+  column_to_rownames(var = 'ID')
+
+Co2 <- select(Co1, 1:3950) # select MTB gene counts used for network analysis
+Co2_Mtb_intra_DM <- Co2 # just for later specific identification 
+df  <- goodSamplesGenes(Co2)
+#df$goodGenes
+df$allOK           # TRUE; thus no outlier found 
+
+# checking outliers with hierarchical clustering
+hierarchical <- hclust(dist(Co2), method = "average")
+
+png(file = file.path(path1, "output/Network_hierarchy_Mtb_intra_DM.png"), width = 20, height = 6, res = 300, units = "in")
+plot(hierarchical)
+dev.off()
+
+
+# Choose a set of soft-thresholding powers
+powers = c(1:10, 7.8, 8.5, 9.2, 9.4, 9.6, 9.8, seq(from = 11, to = 30, by = 2))
+
+# Call the network topology analysis function
+sft <- pickSoftThreshold(Co2, powerVector = powers, verbose = 0, networkType = "signed")
+sft.data <- sft$fitIndices
+
+a1 <- sft.data |> 
+  ggplot(aes(x = Power, y = SFT.R.sq, label = Power)) +
+  geom_point() +
+  geom_text(nudge_y = 0.1) +
+  geom_hline(yintercept = 0.8, color = "red") +
+  labs(x = "Power", y = "Scale free topology model fit, signed R^2") +
+  theme_bw()
+
+a2 <- sft.data |> 
+  ggplot(aes(x = Power, y = mean.k., label = Power)) +
+  geom_point() +
+  geom_text(nudge_y = 0.1) +
+  labs(x = "Power", y = "Mean connectivity") +
+  theme_bw()
+
+#dev.off()
+
+# Combine plots
+X <- grid.arrange(a1, a2, nrow = 2)
+X
+
+ggsave(filename = "output/WGCNA_Mtb_intra_DM_power_threshold.svg", plot = X, height = 10, width = 11, units = "in")
+
+rm(a1, a2, sft, df)
+```
+
+Mtb (DM): Define power threshold and generate clustering modules
+
+```{r}
+# based on the plot select the power closets to the red line with the lowest mean connectivity
+adjacencyMat <- adjacency(Co2, power = 29, type = "signed")    # construct the co-expression network 
+
+TOM <- TOMsimilarity(adjacencyMat, TOMType = "signed");         # Turn adjacency into topological overlap
+dissTOM = 1 - TOM
+geneTree = flashClust(as.dist(dissTOM), method = "average");   # Call the hierarchical clustering function
+plot(geneTree, xlab = "", sub = "", main = "Mtb (intracellular DM): Gene clustering on TOM-based dissimilarity", labels = FALSE, hang = 0.04)
+
+minModuleSize = 15     # We like large modules, so we set the minimum module size
+
+# Module identification using dynamic tree cut. Tree is cut at different "heights".  
+# The lowest merge happened at dissimilarity height 0.001 (very similar),
+# The highest (final) merge happened at dissimilarity 0.995 (very different).
+dynamicMods = cutreeDynamic(dendro = geneTree, distM = dissTOM, deepSplit = 4, pamRespectsDendro = FALSE, minClusterSize = minModuleSize) 
+#table(dynamicMods)
+dynamicColors = labels2colors(dynamicMods)    # Convert numeric lables into colors
+table(dynamicColors)
+
+# Plot the dendrogram and colors underneath. 
+png(file = file.path(path1, "output/DynamicTree_Mtb_intracellular_DM.png"), width = 8, height = 6, res = 300, units = "in")
+plotDendroAndColors(geneTree, dynamicColors, "Mtb (intracellular DM): Dynamic Tree Cut", dendroLabels = FALSE, hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05, main = "Mtb (intracellular DM): Protein dendrogram and module colors")
+dev.off()
+
+# Calculate eigengenes
+MEList = moduleEigengenes(Co2, colors = dynamicColors)
+MEs = MEList$eigengenes
+# Calculate dissimilarity of module eigengenes
+MEDiss = 1-cor(MEs);
+# Cluster module eigengenes
+METree = flashClust(as.dist(MEDiss), method = "average");
+# Plot the result
+pdf("output/ModulesClustering2_Mtb_intra_DM.pdf",width=7,height=6)
+plot(METree, main = "Mtb (intracellular DM): Clustering of module eigengenes",
+     xlab = "", sub = "")
+MEDissThres = 0.25
+# Plot the cut line into the dendrogram
+abline(h = MEDissThres, col = "red")
+# Call an automatic merging function
+merge = mergeCloseModules(Co2, dynamicColors, cutHeight = MEDissThres, verbose = 0)
+# The merged module colors
+mergedColors = merge$colors;
+# Eigengenes of the new merged modules:
+mergedMEs = merge$newMEs
+
+MEList = moduleEigengenes(Co2, colors = mergedColors)
+MEs = MEList$eigengenes
+# Calculate dissimilarity of module eigengenes
+MEDiss = 1-cor(MEs);
+# Cluster module eigengenes
+METree = flashClust(as.dist(MEDiss), method = "average");
+# Plot the result
+plot(METree, main = "Mtb (intracellular DM): Clustering of module eigengenes",
+     xlab = "", sub = "")
+sizeGrWindow(12, 9)
+plotDendroAndColors(geneTree, cbind(dynamicColors, mergedColors),
+                    c("Dynamic Tree Cut", "Merged dynamic"),
+                    dendroLabels = FALSE, hang = 0.03,
+                    addGuide = TRUE, guideHang = 0.05)#no merging was done as the height of each module eigengenes is higher than 0.25
+dev.off()
+
+# Rename to moduleColors
+moduleColors = mergedColors
+# Construct numerical labels corresponding to the colors
+colorOrder = c("grey", standardColors(50));
+moduleLabels = match(moduleColors, colorOrder)-1
+MEs = mergedMEs
+
+# save final eigengenes 
+Eigengenes_Mtb_intra_DM <- MEs
+
+rm(TOM)
+```
+
+Mtb (DM): Heatmap of modules with each other 
+
+```{r}
+# Make a correlation between the modules and the traits of interest
+nSamples <- nrow(Co1)
+
+# Select columns (metadata or other genes) that you want the modules to correlate with
+traits <- select(Co1, 1:3950) # in this case all mtb genes and no metadata
+
+module.trait.corr <- cor(MEs, traits, use = 'p' )
+module.trait.corr.pvalue <- corPvalueStudent(module.trait.corr, nSamples)
+
+# Make heatmap
+heatmap.data <- merge(MEs, traits, by = 'row.names')
+colnames(heatmap.data)
+
+
+## Heatmap
+# see how modules correlate with each other 
+corr_mat <- cor(heatmap.data[, c(2:42)]) # select module-columns
+P1 <- pheatmap(corr_mat)
+P1
+ggsave(filename = "output/WGCNA_Mtb_intra_DM_Heatmap_Clusters_modules.svg", plot = P1, height = 10, width = 14, units = "in")
+
+# How do modules correlate with metadata? --> not done here...
+
+rm(traits, nSamples, heatmap.data, module.trait.corr.pvalue, module.trait.corr)
+```
+
+Mtb (DM): Create network correlations (for cytoscape) 
+
+```{r}
+# 6. Parts of script from Ajie to export proteins and their correlation for cytoscape
+# Rename to moduleColors
+moduleColors = mergedColors
+# Construct numerical labels corresponding to the colors
+colorOrder = c("grey", standardColors(50));
+moduleLabels = match(moduleColors, colorOrder)-1
+MEs = mergedMEs
+
+# Define numbers of genes and samples
+nGenes = ncol(Co2);
+nSamples = nrow(Co2);
+# Recalculate MEs with color labels
+MEs0 = moduleEigengenes(Co2, moduleColors)$eigengenes
+MEs = orderMEs(MEs0)
+
+
+moduleTraitCor = cor(MEs, Co1, use = "p");
+moduleTraitPvalue = corPvalueStudent(moduleTraitCor, nSamples);
+#pdf(file=paste0(resultsDirectory,"ModuleTraits.pdf"),width=3.5,height=5)
+# Will display correlations and their p-values
+textMatrix = paste(signif(moduleTraitCor, 2), "\n(",
+                   signif(moduleTraitPvalue, 1), ")", sep = "");
+dim(textMatrix) = dim(moduleTraitCor)
+par(mar = c(6, 8.5, 3, 3));
+
+
+## determine which proteins are in each module? 
+yada <- tibble(protein = colnames(Co2), moduleColors)
+# --> gives list of genes and which cluster they belong to!
+
+Modules_Mtb_intra_DM <- yada
+write_xlsx(yada,"output/CorrelationNetworkModuleColor_YADA_Mtb_intra_DM.xlsx")
+
+
+
+# preparing data for visualisation 
+thr = 0.55 # choose high power, because otherwise dataset is too big : usually 0.55 is used 
+adjacencyMat <- adjacency(Co2, power = 1, type = "signed hybrid");
+
+m = lower.tri(adjacencyMat,diag = FALSE)
+m = melt(m)
+net = melt(adjacencyMat)
+net = net[which(m$value == TRUE),] # gives ERROR when gene input is higher than 13000 genes...
+
+names(net) = c("Protein1","Protein2","Correlation")
+net = net[which(net$Correlation >= thr),]
+
+# i removed the ., from ajies original script - just a grammar coding note... 
+net <- net|> 
+  left_join(yada, by = c("Protein1" = "protein")) |> 
+  dplyr::rename(moduleColors1=moduleColors) |>
+  left_join(yada, by=c("Protein2" = "protein")) |>
+  dplyr::rename(moduleColors2=moduleColors)
+
+dev.off()
+
+table(Modules_Mtb_intra_DM$moduleColors)
+```
+
+Mtb (DM): Visualize network 
+
+```{r}
+### Visualize network 
+# Create an edge list from the dataframe
+edges <- net |> 
+  select(Protein1, Protein2, Correlation)
+
+# Create a graph from the edge list
+g <- graph_from_data_frame(d = edges, directed = FALSE)
+
+# check whether g is Correlations
+edge_attr_names(g)
+
+# Precompute the module colors for Protein1 and Protein2
+module_colors1 <- setNames(net$moduleColors1, net$Protein1)
+module_colors2 <- setNames(net$moduleColors2, net$Protein2)
+
+# Assign the module colors to the vertices
+V(g)$module <- ifelse(V(g)$name %in% names(module_colors1), 
+                      module_colors1[V(g)$name], 
+                      module_colors2[V(g)$name])
+
+
+### Plot 
+# Edge weights = correlation strength
+E(g)$weight <- abs(E(g)$Correlation)
+
+# Edge widths and colors
+edge_w <- pmax(E(g)$weight * 0.5, 0.05)
+edge_col <- rgb(0.7, 0.7, 0.7, 0.25)
+
+# Layout with weighted FR
+set.seed(42)
+layout <- layout_with_fr(g, weights = E(g)$weight, niter = 1000)
+
+# PNG output
+png(file = file.path(path1, "output/WGCNA_Network_Mtb_intra_DM.png"), width = 6, height = 6, res = 300, units = "in")
+plot(g,
+  layout = layout,
+  vertex.color = V(g)$module,
+  vertex.size = 3,
+  vertex.frame.color = "black",
+  vertex.frame.width = 0.2,
+  vertex.label.cex = 0.3,
+  vertex.label.color = "black",
+  edge.color = edge_col,
+  edge.width = edge_w,
+  main = NA)
+title("Mtb (intracellular DM macrophages): gene co-expression network", cex.main = 0.7)
+dev.off()
+
+
+# Convert module to factor to control legend order
+table(net$moduleColors1)
+
+# Convert module to factor
+V(g)$module <- factor(V(g)$module)
+
+# Create a tidygraph object from the igraph object
+tg <- as_tbl_graph(g)
+
+# Make sure edge attribute is available in tidygraph
+tg <- tg %>% activate(edges) %>% mutate(Correlation = as.numeric(Correlation))
+
+# Define your custom colors (names must match module names exactly)
+module_colors <- c(
+  antiquewhite2 = "antiquewhite2",
+  antiquewhite4 = "antiquewhite4",
+  black = "black",
+  brown2 = "brown2",
+  brown4 = "brown4",
+  coral = "coral",
+  coral1 = "coral1",
+  coral3 = "coral3",
+  cyan = "cyan",
+  darkolivegreen = "darkgreen",
+  darkolivegreen4 = "darkolivegreen4",
+  darkorange = "goldenrod2",
+  darkorange2 = "darkorange2",
+  darkred = "darkred",
+  darkseagreen3 = "green",
+  darkseagreen4 = "darkseagreen4",
+  darkslateblue = "darkslateblue",
+  darkviolet = "violet",
+  firebrick4 = "firebrick4",
+  green = "green",
+  grey = "grey",
+  honeydew1 = "honeydew1",
+  indianred4 = "indianred4",
+  lavenderblush2 = "lavenderblush2",
+  lavenderblush3 = "lavenderblush3",
+  lightcyan = "lightcyan",
+  lightpink4 = "lightpink4",
+  lightyellow = "lightyellow",
+  maroon = "deeppink3",
+  mediumpurple4 = "mediumpurple4",
+  navajowhite2 = "navajowhite2",
+  palevioletred3 = "palevioletred3",
+  plum = "plum",
+  purple = "purple",
+  sienna4 = "sienna4",
+  skyblue1 = "skyblue1",
+  skyblue4 = "blue",
+  steelblue = "blue4",
+  thistle2 = "thistle2",
+  turquoise = "turquoise",
+  yellow4 = "yellow2"
+)
+
+# plot ONLY NODES because of high memory use otherwise...
+P4 <- ggraph(tg, layout = "fr") +
+  geom_node_point(aes(color = module), size = 2) +
+  scale_color_manual(values = module_colors) +
+  theme_void() +
+  ggtitle("Mtb (intracellular DM macrophages): gene co-expression network") +
+  theme(plot.title = element_text(size = 14, hjust = 0.5),
+        legend.position = "right")
+print(P4)
+ggsave("output/WGCNA_Co_expression_network_Mtb_intra_DM.png", plot = P4, height = 8, width = 10, units = "in", dpi = 300)
+
+rm(P4, tg, layout, module_colors1, module_colors2, edges, g)
+```
+
+Find out in which module the lipid-related Mtb genes are
+
+```{r}
+
+# make a list of genes of interest from CYBB correlations
+
+# search for lipid genes in Mtb modules
+CYBB_genes <- read_excel("data/CYBB_correlating_genes_HC.xlsx")
+GOIs <- CYBB_genes$Var2
+
+# filter module genes based on GOIs
+Mtb_GOIs_modules <- Modules_Mtb_intra_DM |> 
+  filter(protein %in% GOIs)
+table(Mtb_GOIs_modules)
+table(Mtb_GOIs_modules$moduleColors)
+
+rm(CYBB_genes, GOIs, Mtb_GOIs_modules)
+```
+
+
+#### ORA
+
+Mtb (intracellular DM): Over-representation analysis of module of interest
+
+```{r}
+# darkgrey module inclduing CYBB
+table(Modules_Mtb_intra_DM$moduleColors)
+
+# filter for module of interest
+ME_color <- Modules_Mtb_intra_DM %>% dplyr::filter(moduleColors == "darkolivegreen")
+#write_xlsx(ME_color, "output/WGCNA_genes_of_module_of_interest_Mtb_intra_DM.xlsx")
+
+# renames the first column to "Assay"
+colnames(ME_color)[1] <- "gene_id"
+
+# ORA
+
+# merge gene ids 
+MEC <- ME_color |> 
+  left_join(annotations, by = c("gene_id")) # use Mtb! gene annotations
+
+# Extract gene IDs
+all_genes <- MEC |> pull(gene_id)
+all_genes <- data.frame(all_genes)
+write_xlsx(all_genes, "output/Mtb_intra_DM_Module_of_interes_gene_list.xlsx")
+
+# Extract locus tags
+gene <- MEC |> pull(locus_tag)
+
+####
+
+# Running pathway enrichment.
+KEGG_enrich <- enricher(gene = gene,
+                        TERM2GENE = KEGG_annot |> filter(term %in% (KEGG_desc |> filter(!str_detect(Description, "Error")) |> pull(KEGG))))
+
+KEGG_enrich_res <- KEGG_enrich@result |> 
+  select(-Description) |> 
+  left_join(KEGG_desc, by = c("ID" = "KEGG"))
+
+GO_enrich <- enricher(gene = gene,
+                      TERM2GENE = GO_annot |> 
+                        filter(term %in% (GO_desc |> 
+                        filter(!str_detect(Description, "missing") & Ontology == "BP") |> 
+                        pull(GO))))
+
+GO_enrich_res <- GO_enrich@result |> 
+  select(-Description) |> 
+  left_join(GO_desc, by = c("ID" = "GO"))
+
+
+write_xlsx(GO_enrich_res, "output/GO_enrich_res_Mtb_intra_DM_Module_of_interest.xlsx")
+
+### CAMM
+CAMM_enrich <- enricher(gene = gene,
+                        TERM2GENE = CAMM_annot)
+
+CAMM_enrich_res <- CAMM_enrich@result
+
+write_xlsx(CAMM_enrich_res, "output/CAMM_enrich_res_Mtb_intra_DM_Module_of_interest.xlsx")
+
+
+
+
+### Plotting results of each pathway enrichment (no significant pathways in GO and KEGG).
+
+# GO.  
+GO_enrich_res |> 
+  #filter(p.adjust < 0.05) |> 
+  head(n = 20) |> 
+  mutate(Description = factor(Description, levels = GO_enrich_res |> 
+                                #filter(p.adjust < 0.05) |> 
+                                head(20) |> pull(Description) |> rev())) |> 
+  ggplot(aes(x = -log10(p.adjust), y = Description, color = RichFactor * 100, size = Count)) +
+  geom_point() +
+  geom_vline(xintercept = -log10(0.05), color = "darkred", linetype = 2) +
+  labs(color = "Enriched [%]",
+       size = "Gene count",
+       title = "Mtb (intracellular DM): darkolivegreen module",
+       subtitle = "") +
+  theme_bw() +
+  scale_color_viridis_c(limits = c(0, 100)) +
+  scale_radius(limits = c(0, NA)) +
+  theme(plot.title = element_text(hjust = 0.5),
+        plot.subtitle = element_text(hjust = 0.5),
+        panel.grid.major.y = element_blank(),
+        axis.title.y = element_blank()) +
+  guides(color = guide_colorbar(order = 2),
+         size = guide_legend(order = 1))
+
+ggsave(filename = "output/DuSe_Mtb_intra_DM_Module_of_interest_GO-enrich.svg", height = 5, width = 8, units = "in")
+
+rm(GO_enrich_res, KEGG_enrich_res, CAMM_enrich_res, GO_enrich_res, KEGG_enrich_res, CAMM_enrich_res)
+```
+
+
+### Host-Mtb correlation
+
+We corrrelate DIABETIC macrophage modules with intracellular Mtb modules. 
+
+```{r}
+# add module colors to gene count tables 
+DM_df <- merge(
+  transposed_host_counts,
+  Modules_DM_macros_infected,
+  by.x = "gene",      # column in the first df
+  by.y = "protein",   # column in the second df
+  all.x = TRUE)
+
+Mtb_DM_df <- merge(
+  transposed_MTB_counts,
+  Modules_Mtb_intra_DM,
+  by.x = "gene_id",      # column in the first df
+  by.y = "protein")
+
+```
+
+Correlate host-pathogen module eigengenes
+
+A module eigengene (ME) is the first principal component of all genes in that module. It captures the dominant expression pattern of the module across samples. Instead of correlating all 40k host genes with 800 Mtb genes, we now only correlate one vector per module. 
+
+```{r}
+
+# Align samples
+common_samples <- intersect(rownames(Eigengenes_DM_macros_infected), rownames(Eigengenes_Mtb_intra_DM))
+DM_MEs  <- as.matrix(Eigengenes_DM_macros_infected[common_samples, ])
+Mtb_DM_MEs <- as.matrix(Eigengenes_Mtb_intra_DM[common_samples, ]) # original or new eigengenes after sub-clustering? 
+
+# Spearman correlations
+cor_mat <- cor(DM_MEs, Mtb_DM_MEs, method = "spearman")
+p_mat <- rcorr(DM_MEs, Mtb_DM_MEs, type = "spearman")$P[1:ncol(DM_MEs),
+                                                     (ncol(DM_MEs)+1):ncol(rcorr(DM_MEs, Mtb_DM_MEs, type="spearman")$P)]
+
+# FDR adjustment
+p_mat_adj <- matrix(p.adjust(as.vector(p_mat), method = "BH"),
+                    nrow = nrow(p_mat), ncol = ncol(p_mat),
+                    dimnames = dimnames(p_mat))
+
+# Significance stars
+stars <- matrix("", nrow = nrow(p_mat_adj), ncol = ncol(p_mat_adj), dimnames = dimnames(p_mat_adj))
+stars[p_mat_adj < 0.05] <- "*"
+stars[p_mat_adj < 0.01] <- "**"
+stars[p_mat_adj < 0.001] <- "***"
+
+
+# select module of interest to plot (dont run when you want to plott all modules)
+# cor_mat <- cor_mat["MEbrown4", , drop = FALSE]
+# stars <- stars["MEbrown4", , drop = FALSE]
+
+
+# Plot heatmap
+Plot1 <- pheatmap(cor_mat,
+                  cluster_rows = TRUE, # set to true when more than one HC module
+                  cluster_cols = TRUE,
+                  display_numbers = stars,
+                  number_color = "black",
+                  color = colorRampPalette(c("blue", "white", "red"))(50),
+                  fontsize_number = 12,
+                  fontsize_row = 10,
+                  fontsize_col = 10,
+                  main = "Infected DM macrophages vs Mtb intracellular module eigengene correlations",
+                  labels_row = paste("DM", rownames(cor_mat)),  # Add 'HC' prefix to row labels
+                  labels_col = paste("Mtb", colnames(cor_mat))) # Add 'Mtb' prefix to column labels
+Plot1
+ggsave("output/DM_vs_Mtb_ModuleCorrelations_Spearman_FDR_all.png", plot = Plot1$gtable, height = 8, width = 10, dpi = 300)
+
+
+
+# show correlation strength with host module 
+
+# HC lightgreen eigengene
+dm_row <- grep("^MEbrown4$", rownames(cor_mat), value = TRUE)
+
+# All Mtb submodules
+mtb_cols <- colnames(cor_mat)
+
+dm_row
+mtb_cols
+
+corrr <- cor_mat[dm_row, mtb_cols, drop = FALSE]
+p_corrr   <- p_mat[dm_row, mtb_cols, drop = FALSE]
+padj_corrr <- p_mat_adj[dm_row, mtb_cols, drop = FALSE]
+
+DM_Mtb_module_corrr_table <- tibble(
+  DM_module  = "brown4",
+  Mtb_module = gsub("^ME", "", colnames(corrr)),
+  Spearman_r = as.numeric(corrr),
+  P_value    = as.numeric(p_corrr),
+  FDR        = as.numeric(padj_corrr)
+) |>
+  mutate(
+    Significance = case_when(
+      FDR < 0.001 ~ "***",
+      FDR < 0.01  ~ "**",
+      FDR < 0.05  ~ "*",
+      TRUE        ~ ""
+    )
+  ) |>
+  arrange(desc(abs(Spearman_r)))
+
+DM_Mtb_module_corrr_table
+
+
+
+### plot R values
+
+df <- DM_Mtb_module_corrr_table |>
+  # Add prefixes
+  mutate(
+    DM_module = paste("DM", DM_module),
+    Mtb_module = paste("Mtb", Mtb_module)
+  ) |>
+  # Order by Spearman_r
+  arrange(Spearman_r) |>
+  # Convert Mtb_module into factor so ggplot respects this order
+  mutate(Mtb_module = factor(Mtb_module, levels = Mtb_module))
+
+# highlight Mtb modules with most lipid/cell wall genes
+df <- df |> mutate(
+    highlight = case_when(
+      Mtb_module == "Mtb darkolivegreen" ~ "darkolivegreen",
+      Mtb_module == "Mtb purple" ~ "purple",
+      TRUE ~ NA_character_))
+
+# plot
+ggplot(df, aes(x = DM_module, y = Mtb_module, fill = Spearman_r)) +
+  geom_tile(color = "white") +
+  geom_tile(
+    data = subset(df, !is.na(highlight)),
+    aes(x = DM_module, y = Mtb_module),
+    fill = NA,
+    color = "darkgreen",
+    linewidth = 1.3) +
+  geom_text(aes(label = round(Spearman_r, 2)), color = "black") +
+  scale_fill_gradient2(
+    low = "blue", mid = "white", high = "red",
+    midpoint = 0,
+    name = "Spearman\ncoefficient") +
+  theme_minimal() +
+  theme(
+    axis.text.x = element_text(angle = 0),
+    axis.text.y = element_text(size = 10),
+    axis.title = element_text(size = 12),
+    plot.title = element_text(hjust = 0.5)) +
+  labs(title = "DM: module eigengene correlations",
+    x = "Infected DM macrophage \nmodule eigengene containing CYBB",
+    y = "Intracellular Mtb module eigengenes")
+
+ggsave("output/DM_vs_Mtb_ModuleCorrelations_Spearman_FDR_MEbrown4.png", height = 8, width = 3.7, dpi = 300)
+
+
+rm(DM_Mtb_module_corrr_table, corrr, p_corrr, padj_corrr, dm_row, mtb_cols, Plot1, cor_mat, stars, p_mat_adj, p_mat, common_samples, DM_MEs, Mtb_DM_MEs)
+```
